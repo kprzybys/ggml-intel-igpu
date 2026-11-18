@@ -21,15 +21,16 @@
 
 ## Następny krok
 
-K5: ten sam pomiar dla enkodera obrazu. Rozszerz tools/op_profile.cpp (worktree backend) o tryb wizji: mtmd
-(link -lmtmd, nagłówki tools/mtmd/mtmd.h + mtmd-helper.h), mtmd_context_params.cb_eval = cb, use_gpu = true,
-device = GEN9 (odpowiednik -mmdev GEN9), mtmd_helper_bitmap_init_from_file dla 4 zdjęć ~/vlm-gen9/images, mtmd_tokenize +
-mtmd_encode_chunk dla każdego (rozgrzewka na pierwszym), czas per operacja i per zdjęcie. Przewidywanie przed pomiarem:
-enkoder 4–5 s/zdjęcie = GEMM ~0,9 s (0,6 TFLOP / 650 GFLOPS) + dekwantyzacja 0 (F16 w cache) + FA d64×16 na CPU
-~1 s + reszta (CPY/ROPE/LN na GPU, podziały) — jeśli FA d64 > 2 s, pierwszy kernel = binarka attention d64 HKV 16.
-Bez GPU-locka nie uruchamiać (enkoder na GEN9).
+K6: sprawdzić hipotezę luki ~3 s/zdjęcie (K5): serwer = kilka llama_decode na zdjęcie, każde z ≥ 8 tokenami przepakowuje
+~2 GB wag spoza CACHE 5000 (~1,35 s). Test w tools/op_profile (tryb tekstowy): prefill 300 jednym wywołaniem vs 300 + 50
+w dwóch wywołaniach vs 250 + 50 + ... — przewidywanie: drugie wywołanie 50 tok. kosztuje ~1,35 s dekwantyzacji (GEN9_INFO
+licznik dekwantyzacji na wywołanie), na CPU-only ~1,2 s. Plus liczba i rozmiary llama_decode w serwerze dla jednego
+zdjęcia (log serwera -lv 4 na PAGES syntetycznych? — bez treści zdjęć nie ma problemu prywatności, to COCO).
+Jeśli potwierdzone: decyzja między (a) progiem M dla wag spoza budżetu (małe porcje na CPU), (b) GEMM czytającym Q
+bezpośrednio (backlog 3, usuwa przepakowania w ogóle) — model obu w tym samym kroku, bez GPU poza testem.
 
-Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,1 s; tekst 300 tok. GEN9 5,9–6,2 s (K4).
+Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,1 s; tekst 300 tok. GEN9 5,9–6,2 s;
+enkoder 8,4–9,6 s / 4 zdjęcia (K5).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -56,7 +57,7 @@ Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,
    (prefill: postać chunkowa WY/UT, C ≤ 64 w SLM; tg: krok rekurencji dla N sekwencji, stan w miejscu), gated RMSNorm.
 5. IMROPE tekstu na GPU.
 6. FA d256 GQA 4:1 z bramką wyjścia (attn_gen: nowy kształt; sprawdzić rejestry/NS).
-7. Enkoder: binarka FA d64 HKV 16; dlaczego ROPE wizji / CPY F16 zostały odrzucone (lista z rozgrzewki).
+7. Enkoder (K5: FA d64×16 na CPU = 31 % enkodera, 0,65 s/zdjęcie): binarka FA d64 HKV 16 — tani krok (generator istnieje); dlaczego ROPE wizji / CPY F16 zostały odrzucone (lista z rozgrzewki).
 8. Partie zdjęć (-np 4/8, klient równoległy): kernel małych partii (M = N) czytający wagi skwantyzowane; stan delta net
    N sekwencji na GPU; porównanie z CPU tg w partiach (raz, do pliku).
 9. Poziom ISA tylko dla pętli ograniczonych obliczeniami, które po 3–8 są blisko sufitu z modelu.
@@ -75,3 +76,5 @@ Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,
   przewidywane 39–41 — luka: ~4 ms narzutu na dekwantyzację przy użyciu (728×).
 - 2026-11-19 00:37 K4: tools/op_profile (d697932): tekst 300 tok. CPU 7,5–9,4 s / GEN9 5,9–6,2 s, operacje CPU poza GEMM
   0,8–1,3 s (GDN 0,3–0,7, conv 0,1–0,2, FA d256 0,06–0,11); enkoder obrazu ~4–5 s/zdjęcie do rozbicia (K5).
+- 2026-11-19 00:40 K5: enkoder 1,4–3,0 s/zdjęcie na GEN9 (CPU 2,4–4,7), FA d64 CPU 31 % (0ead78f); przewidywanie 4–5 s chybione;
+  luka ~3 s/zdjęcie w serwerze -> hipoteza przepakowania przy każdym llama_decode (K6).
