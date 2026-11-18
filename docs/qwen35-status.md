@@ -21,18 +21,21 @@
 
 ## Następny krok
 
-K6: sprawdzić hipotezę luki ~3 s/zdjęcie (K5): serwer = kilka llama_decode na zdjęcie, każde z ≥ 8 tokenami przepakowuje
-~2 GB wag spoza CACHE 5000 (~1,35 s). Test w tools/op_profile (tryb tekstowy): prefill 300 jednym wywołaniem vs 300 + 50
-w dwóch wywołaniach vs 250 + 50 + ... — przewidywanie: drugie wywołanie 50 tok. kosztuje ~1,35 s dekwantyzacji (GEN9_INFO
-licznik dekwantyzacji na wywołanie), na CPU-only ~1,2 s. Plus liczba i rozmiary llama_decode w serwerze dla jednego
-zdjęcia (log serwera -lv 4 na PAGES syntetycznych? — bez treści zdjęć nie ma problemu prywatności, to COCO).
-Jeśli potwierdzone: decyzja między (a) progiem M dla wag spoza budżetu (małe porcje na CPU), (b) GEMM czytającym Q
-bezpośrednio (backlog 3, usuwa przepakowania w ogóle) — model obu w tym samym kroku, bez GPU poza testem.
+K7: uwaga enkoderа d64 × 16 głowic (HKV 16, G 1, bez maski, n_k = 768–1200 łatek, nie zawsze wielokrotność 16) na GPU.
+Biblioteka ma szablon d64 G1 (whisper HKV 20, nemo HKV 8: ~/gen9-wt-qwen35/blas/lib/src/attn.c bins[], generator
+asm/attn_gen.py, docs/attention-gpu.md). Kroki: (1) odczyt, czemu backend odmawia („shape/no binary” 864×) — brak wpisu
+HKV 16 i/lub n_k % 16; (2) model: FLOP enkodera 4·n²·64·16·24 (1200 łatek: 141 GFLOP), kernel whispera d64 osiąga X GFLOPS
+(results/ attention whisper) -> przewidywany czas na zdjęcie vs 0,65 s CPU; (3) binarka dla HKV 16 (generator, ta sama
+procedura co nemo), test test_attn / tools/golden na kształcie Qwen-VL, FP64 referencja; (4) A/B enkodera (op_profile
+vision) z bazą k3 i A/B serwera; teksty: FA na GPU zmienia numerykę enkodera -> pierwszy krok, który świadomie zmienia
+numerykę: najpierw zestaw jakości (backlog 2b) albo co najmniej obejrzenie 4 opisów vs zdjęcia.
 
-Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,1 s; tekst 300 tok. GEN9 5,9–6,2 s;
-enkoder 8,4–9,6 s / 4 zdjęcia (K5).
+Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,1 s; enkoder 8,4–9,6 s / 4 zdjęcia.
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
+
+Bilans prefillu zdjęcia (K6): tekst ~70 % (GEMM 3,8 s przy suficie, dekwantyzacja przy użyciu 1,7 s, CPU ops 1,3 s),
+enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie (CPU) ~65 % czasu całego zdjęcia.
 
 1. ~~Poprawka progu elementwise~~ ZROBIONE K1 (43acb1c).
 2. ~~Profil czysty~~ ZROBIONE K2 (ff6f726): GEMM 36 % (przy suficie), dekwantyzacja 25 % (8,9 s CPU: Q5_K), CPU ops 28 %, execbuf 5 %.
@@ -78,3 +81,4 @@ enkoder 8,4–9,6 s / 4 zdjęcia (K5).
   0,8–1,3 s (GDN 0,3–0,7, conv 0,1–0,2, FA d256 0,06–0,11); enkoder obrazu ~4–5 s/zdjęcie do rozbicia (K5).
 - 2026-11-19 00:40 K5: enkoder 1,4–3,0 s/zdjęcie na GEN9 (CPU 2,4–4,7), FA d64 CPU 31 % (0ead78f); przewidywanie 4–5 s chybione;
   luka ~3 s/zdjęcie w serwerze -> hipoteza przepakowania przy każdym llama_decode (K6).
+- 2026-11-19 00:43 K6: hipoteza przepakowania na każde llama_decode obalona (820ecc5); bilans poprawiony (reszta 0,6–1,3 s/zdj.).
