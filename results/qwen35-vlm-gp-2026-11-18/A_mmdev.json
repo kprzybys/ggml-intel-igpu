@@ -1,0 +1,42 @@
+{
+ "model": "~/vlm-test/models/qwen35-4b-gguf/Qwen3.5-4B-Q4_K_M.gguf",
+ "load_s": 4.0,
+ "images": [
+  {
+   "image": "000000000139.jpg",
+   "wall_s": 91.6,
+   "prompt_ms": 49850,
+   "prompt_n": 319,
+   "tok_s": 4.27,
+   "gen_tokens": 179,
+   "text": "Na zdjęciu widoczny jest jasny, ciepło oświetlony salon i kuchnia w nowoczesnym stylu, z żółtymi ścianami, drewnianymi podłogami oraz dużymi oknami. W tle stoi kobieta w ciemnej sukience, która przygotowuje posiłek przy stole w kuchni. W salonie znajduje się telewizor na białym stoliku, nad nim wisząca szafa, a także stoły z kwiatami i lampy. W prawym rogu widać kominek z świecącą się wewnątrz ogniskiem, a na pierwszym planie – fragment czerwonego stołu z żółtą szklanką. Nie ma widocznych napisów na obiektach ani ścianach. Całość tworzy przytulne, funkcjonalne wnętrze domowe."
+  },
+  {
+   "image": "000000000724.jpg",
+   "wall_s": 107.7,
+   "prompt_ms": 72021,
+   "prompt_n": 251,
+   "tok_s": 3.77,
+   "gen_tokens": 134,
+   "text": "Na zdjęciu widoczny jest odwrócony znak „STOP” (z napisem „STOP” czytany od tyłu) umieszczony na metalowym słupku w pobliżu skrzyżowania drogi. W tle znajdują się drzewa, niskie budynki oraz samochód ciężarowy z załadunkiem, co sugeruje, że miejsce to może być parking lub teren przemysłowy. Nie ma na zdjęciu żadnych osób ani ich czynności. Widoczne są również inne znaki drogowe i elementy infrastruktury, takie jak chodniki i asfaltowe nawierzchnie."
+  },
+  {
+   "image": "000000000785.jpg",
+   "wall_s": 96.9,
+   "prompt_ms": 64559,
+   "prompt_n": 319,
+   "tok_s": 5.01,
+   "gen_tokens": 162,
+   "text": "Na zdjęciu widać kobietę na nartach, która ślizga się po stoku zasypanym śniegiem. Ubrana jest w czerwony kurtkę, czarne spodnie, szalik i czarno-białą czapkę z paskami. W rękach trzyma patyki narciarskie, a na nogach ma niebieskie buty narciarskie. Tło to białe, mroźne terytorium górskie z widocznymi czerwonymi słupkami oznaczającymi ścieżkę. Nie ma widocznych napisów na zdjęciu. Kobieta uśmiecha się do aparatu, co nadaje scenie lekki, relaksujący charakter."
+  },
+  {
+   "image": "000000039769.jpg",
+   "wall_s": 93.7,
+   "prompt_ms": 61711,
+   "prompt_n": 359,
+   "tok_s": 4.88,
+   "gen_tokens": 156,
+   "text": "Na zdjęciu widoczne są dwie koty, które spoczywają na różowej poduszce lub materacu. Koty mają brązowo-czarną szatę z pasami i leżą w relaksowanej pozycji – jeden z nich ma nogi rozłożone, drugi zaś głowę opiera o poduszkę. Obok kotów znajdują się dwa białe piloty do telewizora, co sugeruje, że scena rozgrywa się w salonie lub pokoju z telewizorem. Nie ma na zdjęciu żadnych osób ani napisów. Całość tworzy spokojny, domowy obraz, gdzie koty odpoczywają w towarzystwie przedmiotów codziennego użytku."
+  }
+ ]
+}

@@ -1,0 +1,41 @@
+Qwen3.5-4B VLM (llama-server + mmproj) z backendem GEN9 na gp — krok 1 zlecenia kp-ph-describer
+(~/kp-ph-describer/docs/zlecenie-gen9-qwen35.md), 2026-11-18 22:18–22:28, gpu-lock gp.
+
+Protokół: llama.cpp 2cbe0ec build-cpu, skrypt kp-ph-describer ~/vlm-test/scripts/llama_vlm.py bez zmian
+(4 × COCO val2017 640 px, prompt PL, temp 0, max 300 tokenów, cache_prompt false, -t 4 -c 4096 --reasoning off -ngl 0),
+Qwen3.5-4B Q4_K_M + mmproj-F16. Dodane: -fa on -ot '^gen9_load_backends_only$=CPU' -mmdev GEN9, GEN9_INFO=1.
+libggml-gen9.so z gp ~/gen9-wt-paddle (sha256 82faba7fcd4b…, build z 2026-11-15 worktree paddle-gen9; na kp jego HEAD to a417c99, ta praca jest w main jako 7d23e46).
+Punkt odniesienia CPU: ten sam dzień, ta sama maszyna (kp-ph-describer, ~/vlm-test/results/llama_qwen35.json).
+Wrapper i surowe wyniki: results/qwen35-vlm-gp-2026-11-18/.
+
+s/zdjęcie (prompt_ms = enkoder obrazu + prefill tekstu; tok/s generowania)
+zdjęcie      prompt_n | CPU            | A: GEN9 domyślnie      | B: GEN9_MIN_BATCH=512
+000139       319      | 47,2 12,9 5,17 | 91,6 49,9 4,27          | 48,2 11,9 5,17
+000724       251      | 40,0 12,6 5,19 | 107,7 72,0 3,77         | 41,0 10,6 5,18
+000785       319      | 46,2 16,2 5,17 | 96,9 64,6 5,01          | 45,4 14,3 5,17
+039769       359      | 47,5 18,5 5,16 | 93,7 61,7 4,88          | 38,5 15,7 5,18
+suma prompt_ms        | 60,1 s         | 248,1 s                 | 52,6 s (−12,5 %)
+max RSS               | 5,66 GB        | 4,35 GB                 | 4,67 GB
+(kolumny: wall_s, prompt_s, tok/s; wall_s zależy od liczby wygenerowanych tokenów, które się różnią)
+
+A (GPU dla tekstu i obrazu): 2× wolniej. Wagi tekstu 4B w FP16 (~8 GB) nie mieszczą się w GEN9_CACHE_MB (40 % z 7,6 GB):
+"weights over the cache budget, packed per use 880", dekwantyzacja 1015 razy, 66,7 s (z tego alloc 25,0 s).
+Generowanie też wolniejsze (3,8–5,0 vs 5,17 tok/s): 20 544 podziałów grafu z samymi elementwise na GEN9 + presja pamięci.
+Na gp tekst 4B na GEN9 nie ma sensu; na kp (16 GB, GEN9_CACHE_MB ~9000) do sprawdzenia osobno.
+
+B (GPU tylko dla enkodera obrazu): mnożenia tekstu (≤ 359 tokenów w porcji) zostają na CPU, enkoder (~1200 łatek
+na 640×480) idzie na GPU; 0 przepakowań, 0 przeliczeń FP16→F32. Zysk 0,9–2,8 s/zdjęcie na prefillu, generowanie
+bez zmian. Przy 70 % czasu w generowaniu na CPU cały efekt to ~−5 % czasu na zdjęcie. Uwaga: przy obrazach < 512 łatek
+(małe zdjęcia) enkoder spadnie na CPU — próg działa dla obu modeli naraz.
+
+Na CPU zostaje w enkoderze (lista z rozgrzewki, obraz maks. 8464 łatek): FLASH_ATTN_EXT d64×16 głowic ("shape/no binary",
+864 odmów), ROPE wizji dla tego kształtu, CPY F16 [64 n 16], CONT/UPSCALE z kształtów merger'a. W tekście: delta net,
+FA d_head 256 — zgodnie z odczytem kodu w zleceniu.
+
+Zgodność opisów (greedy; difflib vs CPU: A 0,35/0,84/0,58/0,50, B 0,35/0,69/0,42/0,15): teksty rozjeżdżają się po
+pierwszej różnicy tokenu, treść równoważna. Obejrzane zdjęcia 000139 i 039769: B nie zmyśla — widzi kominek
+(CPU go pomija), na 039769 jako jedyny zauważa zieloną obróżkę kota (jest). Brak powtórzeń/śmieci (w odróżnieniu
+od OpenVINO GPU).
+
+Wniosek dla kroku 2: dźwignią jest generowanie (70 % czasu, CPU, ograniczone przepustowością pamięci gp — 1 kanał).
+Partie -np N na CPU czytają wagi raz na N sekwencji; to sprawdzić najpierw bez GEN9, potem z GEN9 dla prefillu partii.

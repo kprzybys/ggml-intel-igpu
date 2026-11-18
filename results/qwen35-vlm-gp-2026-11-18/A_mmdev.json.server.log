@@ -1,0 +1,238 @@
+warning: no usable GPU found, --gpu-layers option will be ignored
+warning: one possible reason is that llama.cpp was compiled without GPU support
+warning: consult docs/build.md for compilation instructions
+0.00.008.936 I srv  llama_server: initializing ...
+0.00.008.951 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.009.441 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.011.931 I srv    load_model: loading model '~/vlm-test/models/qwen35-4b-gguf/Qwen3.5-4B-Q4_K_M.gguf'
+0.02.825.066 I cmn          init: llama threadpool init, n_threads = 4
+0.03.081.848 W load_hparams: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks
+0.03.081.850 W load_hparams: if you encounter problems with accuracy, try adding --image-min-tokens 1024
+0.03.081.850 W load_hparams: more info: https://github.com/ggml-org/llama.cpp/issues/16842
+
+0.03.701.520 W warmup: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)
+0.03.701.526 W warmup: *****************************************************************
+0.03.701.526 W warmup: WARNING: the mmproj graph uses unsupported operators by the backend
+0.03.701.526 W warmup:          the performance will be suboptimal                      
+0.03.701.527 W warmup:          list of unsupported ops (backend=GEN9):
+0.03.701.529 W warmup:             CONT: type = f32, ne = [92 92 1024 1]
+0.03.701.529 W warmup:             CONT: type = f32, ne = [92 92 1024 1]
+0.03.701.529 W warmup:             CONT: type = f32, ne = [2048 46 92 1]
+0.03.701.530 W warmup:             CONT: type = f32, ne = [1024 8464 1 1]
+0.03.701.530 W warmup:          UPSCALE: type = f32, ne = [92 92 1024 1]
+0.03.701.531 W warmup:             CONT: type = f32, ne = [1024 8464 1 1]
+0.03.701.531 W warmup:             CONT: type = f32, ne = [2048 46 92 1]
+0.03.701.531 W warmup:             CONT: type = f32, ne = [1024 8464 1 1]
+0.03.701.532 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.532 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.533 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.533 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.533 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.534 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.534 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.552 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.552 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.553 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.553 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.553 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.554 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.554 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.555 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.555 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.555 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.556 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.556 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.556 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.557 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.557 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.557 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.558 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.558 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.558 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.559 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.559 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.559 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.560 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.560 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.561 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.561 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.561 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.561 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.562 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.562 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.562 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.563 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.563 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.563 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.564 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.566 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.567 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.567 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.567 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.568 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.568 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.568 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.569 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.569 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.569 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.570 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.570 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.570 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.571 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.571 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.571 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.572 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.572 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.572 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.573 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.573 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.573 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.574 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.574 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.574 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.575 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.575 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.575 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.576 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.576 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.576 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.577 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.577 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.577 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.578 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.578 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.578 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.579 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.579 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.579 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.580 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.580 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.580 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.581 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.581 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.581 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.582 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.582 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.582 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.583 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.583 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.583 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.584 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.584 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.584 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.585 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.585 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.586 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.586 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.586 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.586 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.587 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.587 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.588 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.588 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.588 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.589 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.589 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.589 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.590 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.590 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.590 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.591 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.591 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.591 W warmup:             ROPE: type = f32, ne = [64 16 8464 1]
+0.03.701.591 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.592 W warmup:              CPY: type = f16, ne = [64 8464 16 1]
+0.03.701.592 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.03.701.592 W warmup: flash attention is enabled
+0.03.701.593 W warmup: please report this on github as an issue
+0.03.701.593 W warmup: ref: https://github.com/ggml-org/llama.cpp/pull/16837#issuecomment-3461676118
+0.03.701.593 W warmup: *****************************************************************
+0.03.703.872 I srv    load_model: loaded multimodal model, '~/vlm-test/models/qwen35-4b-gguf/mmproj-F16.gguf'
+0.03.948.648 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 4096, kv_unified = 'true'
+0.03.961.981 I srv  server_run_i: model loaded
+0.03.961.991 I srv  server_on_li: listening on http://127.0.0.1:8091
+0.04.036.962 I slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.04.037.029 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+0.07.811.698 W find_slot: non-consecutive token position 4 after 3 for sequence 0 with 260 new tokens
+0.07.812.516 W find_slot: non-consecutive token position 4 after 3 for sequence 0 with 260 new tokens
+0.32.377.353 W find_slot: non-consecutive token position 74 after 4 for sequence 0 with 51 new tokens
+0.32.378.406 W find_slot: non-consecutive token position 74 after 4 for sequence 0 with 51 new tokens
+0.45.029.054 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    315, progress = 0.99, t =  40.99 s / 7.68 tokens per second
+1.20.076.568 I slot print_timing: id  0 | task 0 | n_gen =    100, tg =   3.78 t/s, tg_3s =   3.82 t/s
+1.23.189.082 I slot print_timing: id  0 | task 0 | n_gen =    116, tg =   3.92 t/s, tg_3s =   5.11 t/s
+1.26.297.806 I slot print_timing: id  0 | task 0 | n_gen =    132, tg =   4.04 t/s, tg_3s =   5.15 t/s
+1.29.410.707 I slot print_timing: id  0 | task 0 | n_gen =    148, tg =   4.14 t/s, tg_3s =   5.14 t/s
+1.32.427.179 I slot print_timing: id  0 | task 0 | n_gen =    163, tg =   4.20 t/s, tg_3s =   4.97 t/s
+1.35.586.080 I slot print_timing: id  0 | task 0 | prompt eval time =   49850.29 ms /   319 tokens (  156.27 ms per token,     6.40 tokens per second)
+1.35.586.084 I slot print_timing: id  0 | task 0 |        eval time =   41698.38 ms /   179 tokens (  234.26 ms per token,     4.27 tokens per second)
+1.35.586.085 I slot print_timing: id  0 | task 0 |       total time =   91548.67 ms /   498 tokens
+1.35.603.986 I slot print_timing: id  0 | task 0 |    graphs reused =        178
+1.35.603.992 I slot print_timing: id  0 | task 0 |   graph reallocs =          1    /     0        (same size) / (changed size)
+1.35.605.738 I slot      release: id  0 | task 0 | stop processing: n_tokens = 497, truncated = 0
+1.35.697.767 I slot get_availabl: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+1.35.698.712 I slot launch_slot_: id  1 | task 182 | processing task, is_child = 0
+1.43.522.379 W find_slot: non-consecutive token position 4 after 3 for sequence 1 with 192 new tokens
+1.43.522.592 W find_slot: non-consecutive token position 4 after 3 for sequence 1 with 192 new tokens
+2.13.628.115 W find_slot: non-consecutive token position 70 after 4 for sequence 1 with 51 new tokens
+2.13.628.287 W find_slot: non-consecutive token position 70 after 4 for sequence 1 with 51 new tokens
+2.35.990.395 I slot print_timing: id  1 | task 182 | prompt processing, n_tokens =    247, progress = 0.98, t =  60.00 s / 4.12 tokens per second
+3.16.546.711 I slot print_timing: id  1 | task 182 | n_gen =    100, tg =   3.47 t/s, tg_3s =   3.50 t/s
+3.19.690.070 I slot print_timing: id  1 | task 182 | n_gen =    116, tg =   3.63 t/s, tg_3s =   5.09 t/s
+3.22.704.891 I slot print_timing: id  1 | task 182 | n_gen =    131, tg =   3.75 t/s, tg_3s =   4.98 t/s
+3.23.308.274 I slot print_timing: id  1 | task 182 | prompt eval time =   72020.96 ms /   251 tokens (  286.94 ms per token,     3.49 tokens per second)
+3.23.308.279 I slot print_timing: id  1 | task 182 |        eval time =   35299.36 ms /   134 tokens (  265.41 ms per token,     3.77 tokens per second)
+3.23.308.281 I slot print_timing: id  1 | task 182 |       total time =  107320.32 ms /   385 tokens
+3.23.308.283 I slot print_timing: id  1 | task 182 |    graphs reused =        309
+3.23.308.284 I slot print_timing: id  1 | task 182 |   graph reallocs =          2    /     0        (same size) / (changed size)
+3.23.313.208 I slot      release: id  1 | task 182 | stop processing: n_tokens = 384, truncated = 0
+3.23.412.186 I slot get_availabl: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+3.23.413.055 I slot launch_slot_: id  2 | task 319 | processing task, is_child = 0
+3.31.704.984 W find_slot: non-consecutive token position 4 after 3 for sequence 2 with 260 new tokens
+3.31.705.237 W find_slot: non-consecutive token position 4 after 3 for sequence 2 with 260 new tokens
+3.56.021.772 W find_slot: non-consecutive token position 74 after 4 for sequence 2 with 51 new tokens
+3.56.022.259 W find_slot: non-consecutive token position 74 after 4 for sequence 2 with 51 new tokens
+4.21.186.005 I slot print_timing: id  2 | task 319 | prompt processing, n_tokens =    315, progress = 0.99, t =  57.67 s / 5.46 tokens per second
+4.47.735.409 I slot print_timing: id  2 | task 319 | n_gen =    100, tg =   5.04 t/s, tg_3s =   5.09 t/s
+4.50.926.935 I slot print_timing: id  2 | task 319 | n_gen =    116, tg =   5.03 t/s, tg_3s =   5.01 t/s
+4.53.945.913 I slot print_timing: id  2 | task 319 | n_gen =    131, tg =   5.03 t/s, tg_3s =   4.97 t/s
+4.57.004.055 I slot print_timing: id  2 | task 319 | n_gen =    146, tg =   5.01 t/s, tg_3s =   4.90 t/s
+5.00.206.289 I slot print_timing: id  2 | task 319 | prompt eval time =   64559.28 ms /   319 tokens (  202.38 ms per token,     4.94 tokens per second)
+5.00.206.293 I slot print_timing: id  2 | task 319 |        eval time =   32128.25 ms /   162 tokens (  199.55 ms per token,     5.01 tokens per second)
+5.00.206.294 I slot print_timing: id  2 | task 319 |       total time =   96687.52 ms /   481 tokens
+5.00.206.295 I slot print_timing: id  2 | task 319 |    graphs reused =        469
+5.00.206.296 I slot print_timing: id  2 | task 319 |   graph reallocs =          2    /     0        (same size) / (changed size)
+5.00.213.043 I slot      release: id  2 | task 319 | stop processing: n_tokens = 480, truncated = 0
+5.00.404.383 I slot get_availabl: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+5.00.406.705 I slot launch_slot_: id  3 | task 484 | processing task, is_child = 0
+5.08.640.218 W find_slot: non-consecutive token position 4 after 3 for sequence 3 with 300 new tokens
+5.08.640.528 W find_slot: non-consecutive token position 4 after 3 for sequence 3 with 300 new tokens
+5.35.665.051 W find_slot: non-consecutive token position 74 after 4 for sequence 3 with 51 new tokens
+5.35.665.216 W find_slot: non-consecutive token position 74 after 4 for sequence 3 with 51 new tokens
+5.49.070.908 I slot print_timing: id  3 | task 484 | prompt processing, n_tokens =    355, progress = 0.99, t =  48.56 s / 7.31 tokens per second
+6.22.502.494 I slot print_timing: id  3 | task 484 | n_gen =    100, tg =   4.88 t/s, tg_3s =   4.93 t/s
+6.25.556.896 I slot print_timing: id  3 | task 484 | n_gen =    114, tg =   4.84 t/s, tg_3s =   4.58 t/s
+6.28.755.634 I slot print_timing: id  3 | task 484 | n_gen =    130, tg =   4.86 t/s, tg_3s =   5.00 t/s
+6.31.809.957 I slot print_timing: id  3 | task 484 | n_gen =    145, tg =   4.87 t/s, tg_3s =   4.91 t/s
+6.33.990.479 I slot print_timing: id  3 | task 484 | prompt eval time =   61710.52 ms /   359 tokens (  171.90 ms per token,     5.82 tokens per second)
+6.33.990.483 I slot print_timing: id  3 | task 484 |        eval time =   31767.58 ms /   156 tokens (  204.95 ms per token,     4.88 tokens per second)
+6.33.990.484 I slot print_timing: id  3 | task 484 |       total time =   93478.10 ms /   515 tokens
+6.33.990.485 I slot print_timing: id  3 | task 484 |    graphs reused =        622
+6.33.990.486 I slot print_timing: id  3 | task 484 |   graph reallocs =          3    /     0        (same size) / (changed size)
+6.34.009.935 I slot      release: id  3 | task 484 | stop processing: n_tokens = 514, truncated = 0
+6.34.031.163 I srv    operator(): operator(): cleaning up before exit...
+gen9: MUL_MAT groups on one input (Q/K/V) 64 covering 128 MUL_MATs; candidates refused for memory overlap 0; outputs recomputed in F32 after FP16 overflow 0
+gen9: splits with elementwise ops but no MUL_MAT / attention (their ops run on ggml-cpu inside GEN9) 20544, nodes 20552
+gen9: whisper-type ops on the GPU: NORM 196 (with MUL+ADD fused 196), GELU 0; MUL_MAT with F16 activations 8
+gen9: MUL_MAT + bias fused in the epilogue 392 (+ GELU 100, + residual 96; residual left unfused because it aliases the output 96; FP16 overflow -> unfused 0)
+gen9: LayerNorm writing the packed GEMM input 192; MUL_MATs using it (no own packing) 192
+gen9: elementwise ops on the GPU: RMS_NORM 752 (with MUL fused 752), ADD 788, MUL 448, ROPE 0; splits run with a wait per op (span not registered or GEN9_EW_SYNC) 0; supports_op asked 21572, declined 13956
+gen9: graph_compute 21740; no-op nodes 2064; MUL_MAT run: cached weight 1239, packed now 233, per call 8; F16 weights 1488 (recomputed in F32 after FP16 overflow: 0); weights over the cache budget, packed per use 880
+gen9: FFN blocks fused 248 (recomputed unfused after FP16 overflow: 0); SWIGLU alone 0; supports_op GLU asked 372, declined 0
+gen9: quantized weights dequantized 1015 (on the GPU: 799; to F32 because of FP16 range: 0), 66.73 s (GPU 32.75; CPU path: alloc 24.97, to_float+FP16 5.50, pack_b 3.52)
+gen9: supports_op MUL_MAT asked 16784, declined: shape/layout 96, type 0, batch<32 12450, hint 0, no GPU 0
+gen9: supports_op FLASH_ATTN_EXT asked 864, declined: GEN9_ATTN off 0, type 0, ALiBi/softcap/sinks 0, shape/no binary 864, layout 0, n_q<32 0, mask/kv_rows shape 0, no GPU 0
+gen9: IM2COL on the GPU 8
+gen9: FLASH_ATTN_EXT with F32 K/V (converted to FP16 in the staging buffer) on the GPU 0; F16 K/V gathered from another layout 0
+gen9: FLASH_ATTN_EXT run on the GPU 0 (0 launches, 0 with kv_rows), 0.000 s, 0.0 GFLOP (0.0 GFLOPS incl. pinning/submit/wait); mask analysis 0.000 s; computed by ggml-cpu inside GEN9: mask not causal/full 0, kv_rows not identity 0, library declined 0, GPU error 0 (0.000 s)
+gen9: FLASH_ATTN_EXT with n_k not a multiple of 16: rounded up on the GPU 0, V tail not finite -> ggml-cpu 0
+gen9: FLASH_ATTN_EXT general masks (several sequences, wrapped cache, kv_rows not identity): on the GPU 0 (0 runs, 0 with K/V gathered), computed by ggml-cpu 0

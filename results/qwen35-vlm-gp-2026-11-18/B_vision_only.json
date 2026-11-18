@@ -1,0 +1,42 @@
+{
+ "model": "~/vlm-test/models/qwen35-4b-gguf/Qwen3.5-4B-Q4_K_M.gguf",
+ "load_s": 2.5,
+ "images": [
+  {
+   "image": "000000000139.jpg",
+   "wall_s": 48.2,
+   "prompt_ms": 11936,
+   "prompt_n": 319,
+   "tok_s": 5.17,
+   "gen_tokens": 188,
+   "text": "Na zdjęciu widoczne jest jasne, ciepło oświetlone wnętrze domu z żółtymi ścianami i drewnianymi podłogami. W tle, w kuchni, stoi kobieta w ciemnej sukience, która przygotowuje posiłek przy stole. Obok niej, w oddalonym rogu, stoi mężczyzna w zielonej koszulce, patrzący przez okno. W salonie znajduje się duża telewizor na białym stoliku, a nad nim wiszą dwa szafki. Na pierwszym planie widać fragment czerwonego stołu z żółtą szklanką i różową kwiatem. W prawej części zdjęcia znajduje się kominek z zielną ścianą, a w tle widać również okna z roślinami oraz radiator. Nie ma widocznych napisów na zdjęciu."
+  },
+  {
+   "image": "000000000724.jpg",
+   "wall_s": 41.0,
+   "prompt_ms": 10634,
+   "prompt_n": 251,
+   "tok_s": 5.18,
+   "gen_tokens": 158,
+   "text": "Na zdjęciu widoczny jest odwrócony znak „STOP” (z napisem „STOP” czytany od tyłu) umieszczony na metalowym słupku w pobliżu skrzyżowania drogi. W tle znajdują się drzewa, niskie budynki oraz samochód ciężarowy z załadunkiem, co sugeruje, że miejsce to może być parking lub teren przemysłowy. Nie ma na zdjęciu żadnych osób – brak czynności ludzkich. Widoczne są również zielone krzewy i asfaltowa nawierzchnia z białymi znakami kierunkowymi. Napis „STOP” jest wyraźnie widoczny, choć odwrócony względem obserwatora."
+  },
+  {
+   "image": "000000000785.jpg",
+   "wall_s": 45.4,
+   "prompt_ms": 14337,
+   "prompt_n": 319,
+   "tok_s": 5.17,
+   "gen_tokens": 161,
+   "text": "Na zdjęciu widać kobietę na nartach, która ślizga się po stoku zasypanym śniegiem. Ubrana jest w czerwony kurtkę, czarne spodnie, niebieskie buty narciarskie oraz czarno-białą czapkę z paskami. W rękach trzyma dwa kijki narciarskie, a na głowie ma okulary przeciwsłoneczne. Tło stanowi biała, zasypana śniegiem góra z czerwonymi markerami na tle. Nie ma widocznych napisów na zdjęciu. Kobieta uśmiecha się do aparatu, co sugeruje, że robi zdjęcie w celach rekreacyjnych lub turystycznych."
+  },
+  {
+   "image": "000000039769.jpg",
+   "wall_s": 38.5,
+   "prompt_ms": 15695,
+   "prompt_n": 359,
+   "tok_s": 5.18,
+   "gen_tokens": 119,
+   "text": "Na zdjęciu widać dwie małe kotki o brązowo-czarnej szatce, które śpią na jaskrawo różowej poduszce lub materacu. Kotki leżą obok siebie, jedna z nich ma na szyi zielny kółko, a obok nich znajdują się dwa białe pilota telewizora. Scena jest spokojna i domowa, bez widocznych osób ani napisów. Miejsce wygląda jak salon lub sypialnia, gdzie koty odpoczywają w komfortowej pozycji."
+  }
+ ]
+}

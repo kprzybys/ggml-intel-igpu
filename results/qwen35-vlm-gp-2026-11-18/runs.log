@@ -1,0 +1,4 @@
+=== A_mmdev 22:18:12 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=82faba7fcd4b args: -mmdev GEN9
+=== END A_mmdev rc=0 22:24:46 maxrss_kb=4351876
+=== B_vision_only 22:25:16 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=82faba7fcd4b args: -mmdev GEN9
+=== END B_vision_only rc=0 22:28:12 maxrss_kb=4666804
