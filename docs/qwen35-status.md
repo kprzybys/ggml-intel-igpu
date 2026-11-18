@@ -21,25 +21,32 @@
 
 ## Następny krok
 
-K2 (backlog 2): czysty profil przebiegu (GEN9_CACHE_MB=5000, bez GEN9_EW_MIN_ROWS, .so z 43acb1c) z GEN9_INFO=1,
-KCL_PROFILE_KERNELS=1, KCL_PHASES=1 + vmstat (przebieg ze swapem > 20 s powtórzyć): udział GEMM / dekwantyzacji /
-elementwise GPU / operacji CPU (delta net, IMROPE, FA d256, enkoder: FA d64, ROPE wizji) / czekania, osobno prefill
-i tg; rozliczyć 136 podziałów (które operacje). Do rozdzielenia kosztów CPU: perf record na llama-server (-g, krótko).
-Przewidywanie zapisać w runs.log przed pomiarem. Wynik ustawi kolejność backlogu 3–7.
-Przed pomiarem skopiuj bieżący .so do ~/gen9-wt-qwen35/base/libggml-gen9-<commit>.so (baza A/B nie może być nadpisywana).
+K3: dekwantyzacja Q5_K na GPU (biblioteka ~/gen9-wt-qwen35/blas: kernel jak gen9blas_dequant Q4_K + bit wysoki qh;
+backend: ggml-gen9.cpp:258 mapowanie typu + GEN9BLAS_Q5_K). Najpierw model: bajty Q5_K (5,5 b/w), przepustowość
+dequant_b16s z K2 (Q4_K/Q6_K: 568 wywołań 1,79 s), przewidywanie czasu GPU dla 160 dekwantyzacji Q5_K i zysku
+prefillu (szac. −8,9 s CPU +~1 s GPU na 4 zdjęcia). Test poprawności: wynik dekwantyzacji Q5_K GPU == ggml to_float
+(bitowo w FP16 po konwersji, cały tensor) + test-backend-ops MUL_MAT q5_K. A/B z bazą ~/gen9-wt-qwen35/base/libggml-gen9-43acb1c.so.
+Uwaga: zmienia numerykę (Q5_K przez GPU zamiast CPU — powinna być identyczna, jeśli dekwantyzacja jest dokładna) ->
+jeśli teksty != K1_a, najpierw sprawdzić bitową zgodność dekwantyzacji; zestaw jakości (2b) przed pierwszą zmianą,
+która ŚWIADOMIE zmienia numerykę.
 
-Baza A/B: ~/gen9-wt-qwen35/backend/build/ggml-backend/libggml-gen9.so (43acb1c, qwen35-gpu), prefix ~/gen9-wt-qwen35/prefix;
-4 zdjęcia 133–136 s, tg 6,9–8,1 tok/s, teksty K1_a (results/qwen35-k1-kp-2026-11-19/).
+Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-43acb1c.so (43acb1c); 4 zdjęcia prefill 49,0 s (K2), suma wall 133–136 s,
+teksty K1_a.
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
 1. ~~Poprawka progu elementwise~~ ZROBIONE K1 (43acb1c).
-2. Profil czysty (bez swapu, CACHE 5000): udział GEMM / dekwantyzacji / operacji CPU / czekania w prefillu i w tg;
+2. ~~Profil czysty~~ ZROBIONE K2 (ff6f726): GEMM 36 % (przy suficie), dekwantyzacja 25 % (8,9 s CPU: Q5_K), CPU ops 28 %, execbuf 5 %.
+   Było: Profil czysty (bez swapu, CACHE 5000): udział GEMM / dekwantyzacji / operacji CPU / czekania w prefillu i w tg;
    liczba podziałów grafu na warstwę.
 2b. Zestaw jakości PRZED pierwszym kernelem zmieniającym numerykę (K1 zgubił „odwrócony STOP” na 000724): 12–20 zdjęć
    (COCO val2017 + 2–3 zdjęcia z telefonu, bez osób prywatnych), dla każdego 3–6 kluczowych faktów (z podpisów COCO /
    obejrzenia), ocena opisu: ile faktów obecnych + zmyślenia; referencja CPU raz do pliku. Miara jakości = suma faktów,
    nie difflib.
+2c. Rozbicie ~14 s operacji CPU (4 zdjęcia): harness ggml-cpu z kształtami Qwen3.5 (GATED_DELTA_NET, SSM_CONV,
+   L2_NORM, IMROPE, FA d256, FA d64×16 wizji, unary) -> kolejność 4–7. perf wymaga perf_event_paranoid ≤ 2 (pytanie
+   do Karola, nie blokuje).
+2d. execbuf 834 µs CPU/wywołanie (K2; norma 7–28 µs), 10,9 obiektów/execbuf — 2,6 s na 4 zdjęcia.
 3. Model + kernel GEMM czytający Q4_K/Q5_K/Q6_K bezpośrednio (prefill, M ≥ 32): usuwa 7,1 GB FP16 i dekwantyzację.
    Wyjście: results/qgemm-model-2026-11-13.txt, results/skinny-q4k-model-2026-11-13.txt (lekcja: pętla ograniczona
    wydawaniem instrukcji, nie pamięcią).
@@ -60,3 +67,5 @@ Baza A/B: ~/gen9-wt-qwen35/backend/build/ggml-backend/libggml-gen9.so (43acb1c, 
   czas w szumie (132/150/149 s na 4 zdjęcia); baza A/B ustalona (results/qwen35-k0-kp-2026-11-18.txt, 6701419 na qwen35-gpu).
 - 2026-11-19 00:07 K1: próg elementwise po tokenach (ew_tokens, 43acb1c na qwen35-gpu): 21 144 -> 136 podziałów bez
   obejścia, tg 6,9–8,1, czas w szumie; teksty inne niż A4, na 000724 zgubiony „odwrócony STOP” -> dodany zestaw jakości (2b).
+- 2026-11-19 00:13 K2: profil (ff6f726): prefill 49 s/4 zdj. = hgemm 17,5 (650 GFLOPS, sufit) + dekwantyzacja 12,5
+  (8,9 CPU — Q5_K bez ścieżki GPU) + CPU ops ~14 + execbuf 2,6 + inne GPU 3,5; następny K3: Q5_K na GPU.
