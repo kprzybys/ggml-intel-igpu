@@ -21,17 +21,19 @@
 
 ## Następny krok
 
-K3: dekwantyzacja Q5_K na GPU (biblioteka ~/gen9-wt-qwen35/blas: kernel jak gen9blas_dequant Q4_K + bit wysoki qh;
-backend: ggml-gen9.cpp:258 mapowanie typu + GEN9BLAS_Q5_K). Najpierw model: bajty Q5_K (5,5 b/w), przepustowość
-dequant_b16s z K2 (Q4_K/Q6_K: 568 wywołań 1,79 s), przewidywanie czasu GPU dla 160 dekwantyzacji Q5_K i zysku
-prefillu (szac. −8,9 s CPU +~1 s GPU na 4 zdjęcia). Test poprawności: wynik dekwantyzacji Q5_K GPU == ggml to_float
-(bitowo w FP16 po konwersji, cały tensor) + test-backend-ops MUL_MAT q5_K. A/B z bazą ~/gen9-wt-qwen35/base/libggml-gen9-43acb1c.so.
-Uwaga: zmienia numerykę (Q5_K przez GPU zamiast CPU — powinna być identyczna, jeśli dekwantyzacja jest dokładna) ->
-jeśli teksty != K1_a, najpierw sprawdzić bitową zgodność dekwantyzacji; zestaw jakości (2b) przed pierwszą zmianą,
-która ŚWIADOMIE zmienia numerykę.
+K4 (backlog 2c): rozbicie ~14 s operacji CPU w prefillu (4 zdjęcia; teraz ~33 % z 43 s). Bez perf: mały program
+w C na ggml (link do ~/src/llama.cpp/build-cpu libggml-base/libggml-cpu), który buduje grafy pojedynczych operacji
+z kształtami Qwen3.5 dla prefillu 300 tokenów / 1040 łatek i mierzy je na backendzie CPU z 4 wątkami (mediana z 5):
+GATED_DELTA_NET (H_v 32, d 128, chunk llama.cpp), SSM_CONV (k 4, 8192 kan.), L2_NORM (q,k 16×128), ROPE IMROPE
+(Q 16×256, K 4×256, 64 wym.), FLASH_ATTN_EXT d256 (16/4, 300 tok.) i d64×16 (1040/1200 łatek), unary
+(sigmoid/softplus/silu/exp), GET_ROWS/CONCAT/TRANSPOSE/CPY delta netu — dokładne listy węzłów z grafu
+(GGML_SCHED_DEBUG=2 albo przegląd qwen35.cpp / delta-net-base.cpp / clip qwen3vl). Mnożenie przez liczbę warstw ×
+4 zdjęcia; suma ma wyjaśnić ~14 s (jeśli nie — luka: narzut podziałów/kopii między backendami). Przewidywanie przed
+pomiarem: FA d64 wizji 3–4 s, delta net (rekurencja+conv+l2+unary) 4–6 s, FA d256 < 1 s, reszta kopie/podziały.
+Bez GPU; harness przyda się też jako test poprawności kerneli (ta sama operacja na GEN9 vs CPU).
 
-Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-43acb1c.so (43acb1c); 4 zdjęcia prefill 49,0 s (K2), suma wall 133–136 s,
-teksty K1_a.
+Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so (921e26b backend + 1876cfe blas); prefill 4 zdjęć 42,7–43,1 s,
+wall 126–131 s, teksty == K1_a.
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -43,6 +45,8 @@ teksty K1_a.
    (COCO val2017 + 2–3 zdjęcia z telefonu, bez osób prywatnych), dla każdego 3–6 kluczowych faktów (z podpisów COCO /
    obejrzenia), ocena opisu: ile faktów obecnych + zmyślenia; referencja CPU raz do pliku. Miara jakości = suma faktów,
    nie difflib.
+2a. ~~Q5_K na GPU~~ ZROBIONE K3 (1876cfe/921e26b): prefill −14,5 %, teksty bajtowo identyczne; zostaje 5,4 s
+   dekwantyzacji (2,5 s kernele + ~2,9 s narzutu na użycie) -> argument za pozycją 3.
 2c. Rozbicie ~14 s operacji CPU (4 zdjęcia): harness ggml-cpu z kształtami Qwen3.5 (GATED_DELTA_NET, SSM_CONV,
    L2_NORM, IMROPE, FA d256, FA d64×16 wizji, unary) -> kolejność 4–7. perf wymaga perf_event_paranoid ≤ 2 (pytanie
    do Karola, nie blokuje).
@@ -69,3 +73,5 @@ teksty K1_a.
   obejścia, tg 6,9–8,1, czas w szumie; teksty inne niż A4, na 000724 zgubiony „odwrócony STOP” -> dodany zestaw jakości (2b).
 - 2026-11-19 00:13 K2: profil (ff6f726): prefill 49 s/4 zdj. = hgemm 17,5 (650 GFLOPS, sufit) + dekwantyzacja 12,5
   (8,9 CPU — Q5_K bez ścieżki GPU) + CPU ops ~14 + execbuf 2,6 + inne GPU 3,5; następny K3: Q5_K na GPU.
+- 2026-11-19 00:25 K3: Q5_K na GPU (1876cfe blas, 921e26b backend): prefill 50,2 -> 42,7/43,1 s (−14,5 %), teksty == K1_a;
+  przewidywane 39–41 — luka: ~4 ms narzutu na dekwantyzację przy użyciu (728×).
