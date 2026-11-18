@@ -1,0 +1,150 @@
+warning: no usable GPU found, --gpu-layers option will be ignored
+warning: one possible reason is that llama.cpp was compiled without GPU support
+warning: consult docs/build.md for compilation instructions
+0.00.008.122 I srv  llama_server: initializing ...
+0.00.008.141 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.008.594 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.010.455 I srv    load_model: loading model '~/models/vlm/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf'
+gen9: FA declined (shape/no binary): D 64 H 16 HKV 16 n_q 8464 n_k 8464 q.ne3 1 k.ne3 1 mask no rows no K f16 nb 128/1083392/17334272 V nb 128/1083392/17334272
+gen9: FA declined (streams): D 256 H 16 HKV 4 n_q 128 n_k 4096 q.ne3 4 k.ne3 1 mask yes rows yes K f16 nb 2048/512/8388608 V nb 2048/512/8388608
+0.01.010.025 I cmn          init: llama threadpool init, n_threads = 4
+0.01.194.039 W load_hparams: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks
+0.01.194.045 W load_hparams: if you encounter problems with accuracy, try adding --image-min-tokens 1024
+0.01.194.045 W load_hparams: more info: https://github.com/ggml-org/llama.cpp/issues/16842
+
+0.01.470.465 W warmup: flash attention is not supported by the current backend; falling back to CPU (performance will be degraded)
+0.01.470.469 W warmup: *****************************************************************
+0.01.470.469 W warmup: WARNING: the mmproj graph uses unsupported operators by the backend
+0.01.470.469 W warmup:          the performance will be suboptimal                      
+0.01.470.470 W warmup:          list of unsupported ops (backend=GEN9):
+0.01.470.471 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.471 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.471 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.472 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.472 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.472 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.473 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.473 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.473 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.474 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.474 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.474 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.475 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.475 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.475 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.476 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.476 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.476 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.477 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.477 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.495 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.496 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.496 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.496 W warmup:   FLASH_ATTN_EXT: type = f32, ne = [64 16 8464 1]
+0.01.470.496 W warmup: flash attention is enabled
+0.01.470.497 W warmup: please report this on github as an issue
+0.01.470.497 W warmup: ref: https://github.com/ggml-org/llama.cpp/pull/16837#issuecomment-3461676118
+0.01.470.497 W warmup: *****************************************************************
+0.01.472.815 I srv    load_model: loaded multimodal model, '~/models/vlm/qwen35-4b/mmproj-F16.gguf'
+0.01.681.749 I srv    load_model: initializing, n_slots = 4, n_ctx_slot = 4096, kv_unified = 'true'
+0.01.686.684 I srv  server_run_i: model loaded
+0.01.686.690 I srv  server_on_li: listening on http://127.0.0.1:8091
+0.02.079.246 I slot get_availabl: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.02.079.317 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+gen9: FA declined (shape/no binary): D 64 H 16 HKV 16 n_q 1040 n_k 1040 q.ne3 1 k.ne3 1 mask no rows no K f16 nb 128/133120/2129920 V nb 128/133120/2129920
+0.05.479.033 W find_slot: non-consecutive token position 4 after 3 for sequence 0 with 260 new tokens
+0.05.479.771 W find_slot: non-consecutive token position 4 after 3 for sequence 0 with 260 new tokens
+gen9: FA declined (shape/no binary): D 256 H 16 HKV 4 n_q 260 n_k 512 q.ne3 1 k.ne3 1 mask yes rows yes K f16 nb 2048/512/8388608 V nb 2048/512/8388608
+0.26.935.944 W find_slot: non-consecutive token position 74 after 4 for sequence 0 with 51 new tokens
+0.26.937.986 W find_slot: non-consecutive token position 74 after 4 for sequence 0 with 51 new tokens
+gen9: FA declined (shape/no binary): D 256 H 16 HKV 4 n_q 51 n_k 512 q.ne3 1 k.ne3 1 mask yes rows yes K f16 nb 2048/512/8388608 V nb 2048/512/8388608
+0.28.714.500 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    315, progress = 0.99, t =  26.63 s / 11.83 tokens per second
+1.02.844.293 I slot print_timing: id  0 | task 0 | n_gen =    100, tg =   4.69 t/s, tg_3s =   4.74 t/s
+1.05.925.307 I slot print_timing: id  0 | task 0 | n_gen =    114, tg =   4.68 t/s, tg_3s =   4.54 t/s
+1.09.058.012 I slot print_timing: id  0 | task 0 | n_gen =    130, tg =   4.73 t/s, tg_3s =   5.11 t/s
+1.12.178.841 I slot print_timing: id  0 | task 0 | n_gen =    144, tg =   4.70 t/s, tg_3s =   4.49 t/s
+1.15.256.568 I slot print_timing: id  0 | task 0 | n_gen =    161, tg =   4.78 t/s, tg_3s =   5.52 t/s
+1.18.304.946 I slot print_timing: id  0 | task 0 | n_gen =    174, tg =   4.73 t/s, tg_3s =   4.26 t/s
+1.18.619.211 I slot print_timing: id  0 | task 0 | prompt eval time =   39674.88 ms /   319 tokens (  124.37 ms per token,     8.04 tokens per second)
+1.18.619.216 I slot print_timing: id  0 | task 0 |        eval time =   36863.65 ms /   176 tokens (  210.65 ms per token,     4.75 tokens per second)
+1.18.619.217 I slot print_timing: id  0 | task 0 |       total time =   76538.52 ms /   495 tokens
+1.18.619.222 I slot print_timing: id  0 | task 0 |    graphs reused =        175
+1.18.619.435 I slot print_timing: id  0 | task 0 |   graph reallocs =          1    /     0        (same size) / (changed size)
+1.18.624.069 I slot      release: id  0 | task 0 | stop processing: n_tokens = 494, truncated = 0
+1.18.870.019 I slot get_availabl: id  1 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+1.18.870.482 I slot launch_slot_: id  1 | task 179 | processing task, is_child = 0
+gen9: FA declined (shape/no binary): D 64 H 16 HKV 16 n_q 768 n_k 768 q.ne3 1 k.ne3 1 mask no rows no K f16 nb 128/98304/1572864 V nb 128/98304/1572864
+1.38.931.723 W find_slot: non-consecutive token position 4 after 3 for sequence 1 with 192 new tokens
+1.38.931.870 W find_slot: non-consecutive token position 4 after 3 for sequence 1 with 192 new tokens
+gen9: FA declined (shape/no binary): D 256 H 16 HKV 4 n_q 192 n_k 256 q.ne3 1 k.ne3 1 mask yes rows yes K f16 nb 2048/512/8388608 V nb 2048/512/8388608
+1.43.260.689 W find_slot: non-consecutive token position 70 after 4 for sequence 1 with 51 new tokens
+1.43.260.813 W find_slot: non-consecutive token position 70 after 4 for sequence 1 with 51 new tokens
+gen9: FA declined (shape/no binary): D 256 H 16 HKV 4 n_q 51 n_k 256 q.ne3 1 k.ne3 1 mask yes rows yes K f16 nb 2048/512/8388608 V nb 2048/512/8388608
+1.44.250.734 I slot print_timing: id  1 | task 179 | prompt processing, n_tokens =    247, progress = 0.98, t =  25.32 s / 9.76 tokens per second
+2.08.515.709 I slot print_timing: id  1 | task 179 | n_gen =    100, tg =   4.15 t/s, tg_3s =   4.19 t/s
+2.11.650.669 I slot print_timing: id  1 | task 179 | n_gen =    110, tg =   4.04 t/s, tg_3s =   3.19 t/s
+2.15.095.513 I slot print_timing: id  1 | task 179 | n_gen =    125, tg =   4.07 t/s, tg_3s =   4.35 t/s
+2.18.369.113 I slot print_timing: id  1 | task 179 | n_gen =    136, tg =   4.00 t/s, tg_3s =   3.36 t/s
+2.21.394.543 I slot print_timing: id  1 | task 179 | n_gen =    147, tg =   3.97 t/s, tg_3s =   3.64 t/s
+2.24.829.401 I slot print_timing: id  1 | task 179 | n_gen =    161, tg =   3.98 t/s, tg_3s =   4.08 t/s
+2.27.809.931 I slot print_timing: id  1 | task 179 | prompt eval time =   25702.03 ms /   251 tokens (  102.40 ms per token,     9.77 tokens per second)
+2.27.809.938 I slot print_timing: id  1 | task 179 |        eval time =   43169.30 ms /   174 tokens (  249.53 ms per token,     4.01 tokens per second)
+2.27.809.940 I slot print_timing: id  1 | task 179 |       total time =   68871.33 ms /   425 tokens
+2.27.809.941 I slot print_timing: id  1 | task 179 |    graphs reused =        346
+2.27.809.942 I slot print_timing: id  1 | task 179 |   graph reallocs =          2    /     0        (same size) / (changed size)
+2.27.809.974 I slot      release: id  1 | task 179 | stop processing: n_tokens = 424, truncated = 0
+2.27.841.786 I slot get_availabl: id  2 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+2.27.841.858 I slot launch_slot_: id  2 | task 356 | processing task, is_child = 0
+2.31.634.436 W find_slot: non-consecutive token position 4 after 3 for sequence 2 with 260 new tokens
+2.31.635.018 W find_slot: non-consecutive token position 4 after 3 for sequence 2 with 260 new tokens
+2.38.184.820 W find_slot: non-consecutive token position 74 after 4 for sequence 2 with 51 new tokens
+2.38.185.055 W find_slot: non-consecutive token position 74 after 4 for sequence 2 with 51 new tokens
+2.39.467.067 I slot print_timing: id  2 | task 356 | prompt processing, n_tokens =    315, progress = 0.99, t =  11.59 s / 27.19 tokens per second
+3.00.927.823 I slot print_timing: id  2 | task 356 | n_gen =    100, tg =   4.70 t/s, tg_3s =   4.74 t/s
+3.04.002.847 I slot print_timing: id  2 | task 356 | n_gen =    113, tg =   4.64 t/s, tg_3s =   4.23 t/s
+3.07.138.842 I slot print_timing: id  2 | task 356 | n_gen =    125, tg =   4.54 t/s, tg_3s =   3.83 t/s
+3.10.121.281 I slot print_timing: id  2 | task 356 | prompt eval time =   11972.72 ms /   319 tokens (   37.53 ms per token,    26.64 tokens per second)
+3.10.121.286 I slot print_timing: id  2 | task 356 |        eval time =   30268.27 ms /   141 tokens (  216.20 ms per token,     4.63 tokens per second)
+3.10.121.287 I slot print_timing: id  2 | task 356 |       total time =   42240.99 ms /   460 tokens
+3.10.121.289 I slot print_timing: id  2 | task 356 |    graphs reused =        485
+3.10.121.290 I slot print_timing: id  2 | task 356 |   graph reallocs =          2    /     0        (same size) / (changed size)
+3.10.121.318 I slot      release: id  2 | task 356 | stop processing: n_tokens = 459, truncated = 0
+3.10.151.578 I slot get_availabl: id  3 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+3.10.151.673 I slot launch_slot_: id  3 | task 500 | processing task, is_child = 0
+gen9: FA declined (shape/no binary): D 64 H 16 HKV 16 n_q 1200 n_k 1200 q.ne3 1 k.ne3 1 mask no rows no K f16 nb 128/153600/2457600 V nb 128/153600/2457600
+3.13.573.779 W find_slot: non-consecutive token position 4 after 3 for sequence 3 with 300 new tokens
+3.13.574.323 W find_slot: non-consecutive token position 4 after 3 for sequence 3 with 300 new tokens
+gen9: FA declined (shape/no binary): D 256 H 16 HKV 4 n_q 300 n_k 512 q.ne3 1 k.ne3 1 mask yes rows yes K f16 nb 2048/512/8388608 V nb 2048/512/8388608
+3.19.250.521 W find_slot: non-consecutive token position 74 after 4 for sequence 3 with 51 new tokens
+3.19.250.788 W find_slot: non-consecutive token position 74 after 4 for sequence 3 with 51 new tokens
+3.20.220.306 I slot print_timing: id  3 | task 500 | prompt processing, n_tokens =    355, progress = 0.99, t =  10.04 s / 35.37 tokens per second
+3.41.682.022 I slot print_timing: id  3 | task 500 | n_gen =    100, tg =   4.68 t/s, tg_3s =   4.73 t/s
+3.44.754.191 I slot print_timing: id  3 | task 500 | n_gen =    113, tg =   4.63 t/s, tg_3s =   4.23 t/s
+3.47.912.162 I slot print_timing: id  3 | task 500 | n_gen =    125, tg =   4.53 t/s, tg_3s =   3.80 t/s
+3.51.003.693 I slot print_timing: id  3 | task 500 | n_gen =    136, tg =   4.43 t/s, tg_3s =   3.56 t/s
+3.54.169.968 I slot print_timing: id  3 | task 500 | n_gen =    147, tg =   4.34 t/s, tg_3s =   3.47 t/s
+3.56.513.571 I slot print_timing: id  3 | task 500 | prompt eval time =   10357.25 ms /   359 tokens (   28.85 ms per token,    34.66 tokens per second)
+3.56.513.578 I slot print_timing: id  3 | task 500 |        eval time =   35971.50 ms /   157 tokens (  230.59 ms per token,     4.34 tokens per second)
+3.56.513.580 I slot print_timing: id  3 | task 500 |       total time =   46328.75 ms /   516 tokens
+3.56.513.581 I slot print_timing: id  3 | task 500 |    graphs reused =        639
+3.56.513.582 I slot print_timing: id  3 | task 500 |   graph reallocs =          3    /     0        (same size) / (changed size)
+3.56.520.772 I slot      release: id  3 | task 500 | stop processing: n_tokens = 515, truncated = 0
+3.56.539.348 I srv    operator(): operator(): cleaning up before exit...
+gen9: FLASH_ATTN_EXT with KV streams on the GPU 0 (decoding kernel 0), back to ggml-cpu 0; GEN9_ATTN_VERIFY nodes 0, max NMSE 0.000e+00
+gen9: no-wait splits (GEN9_MM_NOWAIT) 0, failed on FP16 overflow 0
+gen9: MUL_MAT groups on one input (Q/K/V) 64 covering 128 MUL_MATs; candidates refused for memory overlap 0; outputs recomputed in F32 after FP16 overflow 0
+gen9: splits with elementwise ops but no MUL_MAT / attention (their ops run on ggml-cpu inside GEN9) 21144, nodes 21152
+gen9: whisper-type ops on the GPU: NORM 196 (with MUL+ADD fused 196), GELU 0; MUL_MAT with F16 activations 8
+gen9: MUL_MAT + bias fused in the epilogue 392 (+ GELU 100, + residual 96; residual left unfused because it aliases the output 96; FP16 overflow -> unfused 0)
+gen9: LayerNorm writing the packed GEMM input 192; MUL_MATs using it (no own packing) 192
+gen9: elementwise ops on the GPU: RMS_NORM 752 (with MUL fused 752), ADD 796, MUL 448, ROPE 192, SET_ROWS 0; splits run with a wait per op (span not registered or GEN9_EW_SYNC) 0; supports_op asked 25456, declined 16900
+gen9: graph_compute 22340; no-op nodes 2572; MUL_MAT run: cached weight 2009, packed now 343, per call 8; F16 weights 1488 (recomputed in F32 after FP16 overflow: 0); weights over the cache budget, packed per use 0
+gen9: FFN blocks fused 248 (recomputed unfused after FP16 overflow: 0); SWIGLU alone 0; supports_op GLU asked 372, declined 0
+gen9: quantized weights dequantized 245 (on the GPU: 197; to F32 because of FP16 range: 0), 16.55 s (GPU 12.58; CPU path: alloc 0.81, to_float+FP16 1.38, pack_b 1.79)
+gen9: supports_op MUL_MAT asked 16784, declined: shape/layout 96, type 0, batch<32 12450, hint 0, no GPU 0
+gen9: supports_op FLASH_ATTN_EXT asked 864, declined: GEN9_ATTN off 0, type 0, ALiBi/softcap/sinks 0, shape/no binary 864, layout 0, n_q<32 0, mask/kv_rows shape 0, no GPU 0
+gen9: IM2COL on the GPU 8; CPY/CONT/DUP on the GPU 220 (misaligned -> ggml-cpu 0); UPSCALE 4; ROPE vision 192
+gen9: FLASH_ATTN_EXT with F32 K/V (converted to FP16 in the staging buffer) on the GPU 0; F16 K/V gathered from another layout 0
+gen9: FLASH_ATTN_EXT run on the GPU 0 (0 launches, 0 with kv_rows), 0.000 s, 0.0 GFLOP (0.0 GFLOPS incl. pinning/submit/wait); mask analysis 0.000 s; computed by ggml-cpu inside GEN9: mask not causal/full 0, kv_rows not identity 0, library declined 0, GPU error 0 (0.000 s)
+gen9: FLASH_ATTN_EXT with n_k not a multiple of 16: rounded up on the GPU 0, V tail not finite -> ggml-cpu 0
+gen9: FLASH_ATTN_EXT general masks (several sequences, wrapped cache, kv_rows not identity): on the GPU 0 (0 runs, 0 with K/V gathered), computed by ggml-cpu 0

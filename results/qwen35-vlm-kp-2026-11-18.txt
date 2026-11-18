@@ -1,0 +1,37 @@
+Qwen3.5-4B VLM na kp-laptop (16 GB, 2 kanały) z backendem GEN9 — plan „16 GB” (decyzja Karola 2026-11-18), 23:14–23:35,
+gpu-lock kp; kpds-worker-cpu i kpds-search wstrzymane na czas testu (zgoda Karola), potem uruchomione z powrotem (active).
+
+Protokół jak na gp (results/qwen35-vlm-gp-2026-11-18.txt): llama.cpp 2cbe0ec build-cpu, llama_vlm.py kp-ph-describer (ścieżki
+lokalne), te same 4 zdjęcia COCO i prompt, temp 0, max 300, -t 4 -c 4096 --reasoning off -ngl 0 -fa on
+-ot '^gen9_load_backends_only$=CPU'; model skopiowany z gp (sha256 zgodne). libggml-gen9.so z kp ~/gen9-wt-paddle (HEAD a417c99,
+sha256 bc781314b5f1…). Zasilanie AC, pulpit (sway, Firefox, kilka aplikacji) działał; kp dławi termicznie
+(package_throttle_count 279 -> 1085 w 21 min). Surowe dane: results/qwen35-vlm-kp-2026-11-18/.
+
+wall_s / prompt_s / tok/s generowania (zdjęcia 139, 724, 785, 39769)
+CPU                         58,8/23,9/5,38  31,6/15,6/7,23  39,3/18,1/7,28  44,0/21,2/6,60
+B  MIN_BATCH=512 (enkoder)  38,7/13,8/6,38  35,2/12,0/6,53  38,0/17,5/6,93  37,5/18,8/6,99
+A  CACHE 8000               76,6/39,7/4,75  69,1/25,7/4,01  42,3/12,0/4,63  46,4/10,4/4,34
+A2 CACHE 8000 EW_MIN_ROWS64 61,2/37,5/7,77  33,1/12,3/6,73  30,9/ 9,3/6,98 147,6/129,9/7,65
+A3 = A2 + KCL profil        68,5/42,0/6,93  43,7/15,5/4,98  49,4/17,2/4,73  41,1/13,5/4,90
+A4 CACHE 5000 EW_MIN_ROWS64 43,3/16,2/6,75  29,0/ 8,5/6,84  33,5/11,2/6,74  31,6/12,1/6,92   <- najlepszy
+(pierwsze zdjęcie w A* zawiera pakowanie wag przy pierwszym użyciu: 11–17 s dekwantyzacji)
+
+Ustalenia
+1. Prefill tekstu na GPU działa na 16 GB: bez swapu prefill 8,5–12,3 s vs CPU 15,6–21,2 s (~1,5–2×). Brak przeliczeń FP16->F32.
+2. Błąd progu elementwise (do poprawy w kodzie): GEN9_EW_MIN_ROWS liczy WIERSZE, a normy per głowica (ssm_norm 32×128,
+   q/k norm 16×256) mają przy 1 tokenie 16–32 wiersze > próg 8 -> w generowaniu 21 144 podziałów grafu z samymi
+   elementwise na GEN9 (liczone i tak przez ggml-cpu), tg 4,0–4,8 zamiast 6,6–7,3 tok/s. Obejście GEN9_EW_MIN_ROWS=64:
+   404 podziały, tg 6,7–7,8. Poprawka: próg po liczbie tokenów (ne[1] dla [d, heads, tokens]), nie ggml_nrows.
+   Przy partiach -np N obejście znów pęknie (N·32 wierszy).
+3. Pamięć: pełny cache FP16 (7,1 GB) + Q4 dla CPU (2,6 GB) + pulpit = swap: A3 190 z ~207 s ze swapem (si 1,34 M,
+   so 2,28 M stron), stąd 130 s na jednym zdjęciu w A2 i tg 4,7–4,9 w A3 (profil KCL bezużyteczny — zaszumiony swapem).
+   CACHE 5000 (384 przepakowań na przebieg, dekwantyzacja 11,2 s łącznie) ma mniej swapu (68 s) i jest najszybszy.
+   => Także na 16 GB kopia FP16 obok Q4 to główny problem: GEMM/małe partie czytające Q4_K/Q5_K/Q6_K bezpośrednio
+   wracają na 1. miejsce planu (usuwa 7,1 GB i dekwantyzację).
+4. Zgodność: teksty A2 == A4 bajtowo (rozmiar cache nie zmienia numeryki); vs CPU difflib 0,25/0,13/0,82/0,69, treść
+   poprawna, bez powtórzeń (fragmenty sprawdzone ręcznie). Liczba tokenów generowanych na GPU powtarzalna (184/140/151/136).
+
+Polecenie dla kp-ph-describer na 16 GB (stan na dziś):
+GGML_BACKEND_PATH=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so GEN9_CACHE_MB=5000 GEN9_EW_MIN_ROWS=64 \
+  llama-server … -ngl 0 -fa on -ot '^gen9_load_backends_only$=CPU' -mmdev GEN9
+-> ~29–34 s/zdjęcie po rozgrzaniu (CPU na kp 32–59 s, duży rozrzut przez dławienie), ok. 110–120 zdjęć/h.

@@ -1,0 +1,42 @@
+{
+ "model": "~/models/vlm/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+ "load_s": 2.0,
+ "images": [
+  {
+   "image": "000000000139.jpg",
+   "wall_s": 76.6,
+   "prompt_ms": 39675,
+   "prompt_n": 319,
+   "tok_s": 4.75,
+   "gen_tokens": 176,
+   "text": "Na zdjęciu widoczny jest jasny, ciepło oświetlony salon i kuchnia w nowoczesnym mieszkaniu z żółtymi ścianami i drewnianymi podłogami. W tle stoi kobieta w ciemnej sukience, która przygotowuje posiłek przy stole jadalnym, a obok niej mężczyzna siedzi przy oknie. W salonie znajduje się duża telewizor na białym stoliku, nad nim wiszą dwa szafki, a na ścianie – radiator i okna z roślinami. W prawym rogu widać kominek z świecącą lampą oraz na pierwszym planie – okrągły stolik z kwiatem w żółtym słoiku. Nie ma żadnych widocznych napisów na przedmiotach ani ścianach."
+  },
+  {
+   "image": "000000000724.jpg",
+   "wall_s": 69.1,
+   "prompt_ms": 25702,
+   "prompt_n": 251,
+   "tok_s": 4.01,
+   "gen_tokens": 174,
+   "text": "Na zdjęciu widoczny jest czerwony znak „STOP” (STOP) umieszczony na metalowym słupku w centrum kadru, skierowany w stronę obserwatora. W tle znajduje się asfaltowa ulica z białą strzałką kierującą ruch, a po lewej stronie stoi ciężarowy pojazd budowlany lub gospodarczy, prawdopodobnie w trakcie pracy lub oczekujący. Po prawej stronie rosną drzewa i krzewy, a w oddali widać budynek o jasnej fasadzie. Nie ma na zdjęciu żadnych osób – scena przedstawia jedynie elementy infrastruktury drożnej i otoczenie miejskie lub podmiejskie. Widoczne napisy to tylko „STOP” na znakach, które są kluczowym elementem kompozycji."
+  },
+  {
+   "image": "000000000785.jpg",
+   "wall_s": 42.3,
+   "prompt_ms": 11973,
+   "prompt_n": 319,
+   "tok_s": 4.63,
+   "gen_tokens": 141,
+   "text": "Na zdjęciu widać kobietę na nartach, która ślizga się po stoku zasypanym śniegiem. Ubrana jest w czerwony kurtkę, czarne spodnie, szalik i czarno-białą czapkę, a także nosi okulary przeciwsłoneczne. W rękach trzyma dwa kijki narciarskie, a na nogach ma niebieskie buty narciarskie z nartami. Tło stanowi białe, pokryte śniegiem tereny górskie z czerwonymi markerami na tle. Nie ma widocznych napisów na zdjęciu."
+  },
+  {
+   "image": "000000039769.jpg",
+   "wall_s": 46.4,
+   "prompt_ms": 10357,
+   "prompt_n": 359,
+   "tok_s": 4.34,
+   "gen_tokens": 157,
+   "text": "Na zdjęciu widać dwie małe koty o brązowo-czarnych plamach, które śpią na jaskrawo różowej poduszce lub materacu. Kot leży po lewej stronie z głową opartą o dalton, a drugi kot po prawej stronie również w pozycji relaksacyjnej, z głową skierowaną do dołu. Obok kotów znajdują się dwa białe pilota – jeden leży obok pierwszego kota, drugi obok drugiego. Nie ma na zdjęciu żadnych osób, napisów ani wyraźnych znaków. Scena przedstawia spokojny moment odpoczynku zwierząt w domowym otoczeniu, prawdopodobnie na kanapie lub łóżku."
+  }
+ ]
+}

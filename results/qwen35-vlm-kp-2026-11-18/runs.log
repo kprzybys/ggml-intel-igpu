@@ -1,0 +1,12 @@
+=== CPU cpu 23:14:11  env:  args:  ac=1 mhz=3700.010
+=== END CPU rc=0 23:17:10 maxrss_kb=5658988 pkg_throttle=681
+=== B gen9 23:17:16 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=bc781314b5f1 env: GEN9_MIN_BATCH=512  args: -mmdev GEN9 ac=1 mhz=3096.177
+=== END B rc=0 23:19:48 maxrss_kb=4548780 pkg_throttle=875
+=== A gen9 23:19:48 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=bc781314b5f1 env: GEN9_CACHE_MB=8000  args: -mmdev GEN9 ac=1 mhz=3405.096
+=== END A rc=0 23:23:46 maxrss_kb=4206964 pkg_throttle=896
+=== A2 gen9 23:24:10 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=bc781314b5f1 env: GEN9_EW_MIN_ROWS=64 GEN9_CACHE_MB=8000  args: -mmdev GEN9 ac=1 mhz=3299.948
+=== END A2 rc=0 23:28:47 maxrss_kb=4298964 pkg_throttle=1061
+=== A3 gen9 23:29:06 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=bc781314b5f1 env: KCL_PROFILE_KERNELS=1 KCL_PHASES=1 GEN9_EW_MIN_ROWS=64 GEN9_CACHE_MB=8000  args: -mmdev GEN9 ac=1 mhz=3500.010
+=== END A3 rc=0 23:32:33 maxrss_kb=4209016 pkg_throttle=1085
+=== A4 gen9 23:32:46 BP=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so sha=bc781314b5f1 env: GEN9_EW_MIN_ROWS=64 GEN9_CACHE_MB=5000  args: -mmdev GEN9 ac=1 mhz=2899.988
+=== END A4 rc=0 23:35:07 maxrss_kb=4501180 pkg_throttle=1085
