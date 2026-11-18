@@ -1,9 +1,10 @@
 
 ## Najlepszy wynik (kp, 16 GB)
 
-29–34 s/zdjęcie po rozgrzaniu (ok. 110–120 zdjęć/h), 2026-11-18, commit bfa9ccb:
-`GGML_BACKEND_PATH=~/gen9-wt-paddle/ggml-backend/libggml-gen9.so GEN9_CACHE_MB=5000 GEN9_EW_MIN_ROWS=64 llama-server …
--ngl 0 -fa on -ot '^gen9_load_backends_only$=CPU' -mmdev GEN9`. CPU: 32–59 s (kp dławi termicznie).
+25,0 s/zdjęcie (~144 zdjęć/h), 4 zdjęcia naraz (llama-server -np 4 + klient równoległy ~/vlm-gen9/llama_vlm_par.py),
+2026-11-19 K8 (79b72dc na qwen35-gpu): GGML_BACKEND_PATH=~/gen9-wt-qwen35/base/libggml-gen9-k7.so (z prefix
+~/gen9-wt-qwen35/prefix, b9ed855) GEN9_CACHE_MB=5000 llama-server … -np 4 -c 8192 -ngl 0 -fa on
+-ot '^gen9_load_backends_only$=CPU' -mmdev GEN9. Pojedynczo: ~29–31 s. CPU -np 4: 27,7 s; CPU pojedynczo 32–59 s.
 
 ## Fakty (z pomiarów i odczytu kodu)
 
@@ -21,17 +22,17 @@
 
 ## Następny krok
 
-K8 (analiza + jeden pomiar referencyjny): kernele czytające wagi Q4_K/Q5_K/Q6_K bezpośrednio — model dla dwóch
-zastosowań: (a) prefill M ≥ 32 (dziś: FP16 GEMM 650 GFLOPS przy suficie + dekwantyzacja przy użyciu ~1,7 s/zdjęcie +
-7,1 GB FP16 -> swap), (b) generowanie partiami M = N = 4–8 zdjęć (generowanie = ~65 % czasu zdjęcia; CPU ~114 ms/krok
-MUL_MAT = 2,69 GB/23,6 GB/s). Wejście: ~/gen9-gpu-blas results/qgemm-model-2026-11-13.txt, skinny-q4k-model-2026-11-13.txt,
-spec-verify-batch-2026-11-13.txt, docs/kernel-guide.md §1 check 4 (dekodowanie +~2 instr./16 mad, pętla bez luzu),
-docs/skinny-gemm.md. Wynik: przewidywany czas na zdjęcie dla (a) i (b) z założeniami, decyzja, który kernel pierwszy.
-Pomiar referencyjny (RAZ, do pliku): CPU generowanie w partiach — llama-server -np 4 + 4 równoległe żądania (klient
-równoległy: dopisać tryb do ~/vlm-gen9/llama_vlm.py), tok/s łącznie i s/zdjęcie; GEN9 tylko dla enkodera i prefillu
-jak dziś. To cel, który GPU w partiach musi pobić.
+K9: generowanie partią N = 8 na GPU istniejącymi kernelami. Przygotowanie: 8 zdjęć (4 obecne + 4 kolejne z COCO val2017
+do ~/vlm-gen9/images8, ten sam rozmiar ~640 px; albo 4 × 2 kopie — prompt i obraz identyczne dają ten sam tekst, do
+pomiaru czasu wystarczy, ale kopie można dzielić w cache promptu: cache_prompt false w kliencie). Konfiguracja:
+llama-server -np 8 -c 16384, GEN9_MIN_BATCH ≤ 8 (np. 4) żeby MUL_MAT z M = N szły na GPU, GEN9_CACHE_MB ~8000 (cały
+tekst FP16 + wizja), GEN9_INFO, vmstat (swap > 20 s = przebieg do powtórki / mniejszy budżet), RSS i page cache.
+Przewidywanie zapisać przed pomiarem (model K8: ~300 ms/krok + CPU ops ~14 ms × N ≈ 410 ms/krok dla 8 sekw. ≈ 19,5
+tok/s łącznie; paczka 8 zdjęć ≈ prefill 8 × ~9 s + 160 kroków × 0,41 s ≈ 72 + 66 = ~140 s ≈ 17–18 s/zdjęcie).
+Porównanie: ta sama paczka 8 z obecną konfiguracją (MIN_BATCH domyślne -> tg partią na CPU).
+Uwaga: -np 8 dzieli wątki CPU i pamięć KV; sprawdzić, że opisy dalej poprawne (fragmenty).
 
-Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k7.so (+ prefix z b9ed855); prefill 4 zdjęć ~42 s (K3 −~1 s z K7).
+Baza: libggml-gen9-k7.so; 4 naraz 25,0 s/zdjęcie (K8).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -62,7 +63,7 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
 5. IMROPE tekstu na GPU.
 6. FA d256 GQA 4:1 z bramką wyjścia (attn_gen: nowy kształt; sprawdzić rejestry/NS).
 7. ~~Enkoder FA d64×16~~ ZROBIONE K7 (b9ed855/f13b763): enkoder −13 %, NMSE 2e-13. Było: Enkoder (K5: FA d64×16 na CPU = 31 % enkodera, 0,65 s/zdjęcie): binarka FA d64 HKV 16 — tani krok (generator istnieje); dlaczego ROPE wizji / CPY F16 zostały odrzucone (lista z rozgrzewki).
-8. Partie zdjęć (-np 4/8, klient równoległy): kernel małych partii (M = N) czytający wagi skwantyzowane; stan delta net
+8. Partie zdjęć — K8: CPU/GEN9 -np 4 zmierzone (25,0 s/zdj.), K9 = tg partią na GPU. Było: Partie zdjęć (-np 4/8, klient równoległy): kernel małych partii (M = N) czytający wagi skwantyzowane; stan delta net
    N sekwencji na GPU; porównanie z CPU tg w partiach (raz, do pliku).
 9. Poziom ISA tylko dla pętli ograniczonych obliczeniami, które po 3–8 są blisko sufitu z modelu.
 
@@ -85,3 +86,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
 - 2026-11-19 00:43 K6: hipoteza przepakowania na każde llama_decode obalona (820ecc5); bilans poprawiony (reszta 0,6–1,3 s/zdj.).
 - 2026-11-19 00:56 K7: uwaga enkodera na GPU (attn_qwenvl_tokc, b9ed855 blas / f13b763 backend): enkoder −13 %, 224 GFLOPS,
   NMSE 2e-13; pułapka: nowa binarka attention wymaga wpisu w 4 miejscach (Makefile, CMake ATTN_TOKC, bins[], lib/gen_kernels.py).
+- 2026-11-19 01:02 K8: model kerneli Q (79b72dc): prefill fused ~−1,2 s/zdj. drogo; tg partią na GPU z cache FP16 ~300 ms/krok
+  dla N ≤ 16 bez nowego kernela. Referencja -np 4: CPU 27,7, GEN9 25,0 s/zdj. (nowy najlepszy, ~144/h).
