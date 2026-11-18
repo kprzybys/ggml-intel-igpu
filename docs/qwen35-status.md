@@ -21,20 +21,25 @@
 
 ## Następny krok
 
-K1 (backlog 1): poprawka progu elementwise w backendzie (worktree ~/gen9-wt-qwen35/backend, gałąź qwen35-gpu):
-liczyć tokeny zamiast ggml_nrows dla norm per głowica (kształt [d, heads, tokens]); najpierw odczyt gen9_supports_ew
-(ggml-gen9.cpp ~1726–1800) i lista operacji, które w tg (1 token) przechodzą próg 8 przy GEN9_EW_MIN_ROWS domyślnym.
-Przewidywanie przed pomiarem: bez GEN9_EW_MIN_ROWS podziały w tg ~400 (jak z obejściem), tg = A4, prefill bez zmian
-(normy prefillu dalej na GPU). Test: test-backend-ops dla RMS_NORM/L2_NORM/MUL, potem A/B z bazą K0 (teksty == A4).
+K2 (backlog 2): czysty profil przebiegu (GEN9_CACHE_MB=5000, bez GEN9_EW_MIN_ROWS, .so z 43acb1c) z GEN9_INFO=1,
+KCL_PROFILE_KERNELS=1, KCL_PHASES=1 + vmstat (przebieg ze swapem > 20 s powtórzyć): udział GEMM / dekwantyzacji /
+elementwise GPU / operacji CPU (delta net, IMROPE, FA d256, enkoder: FA d64, ROPE wizji) / czekania, osobno prefill
+i tg; rozliczyć 136 podziałów (które operacje). Do rozdzielenia kosztów CPU: perf record na llama-server (-g, krótko).
+Przewidywanie zapisać w runs.log przed pomiarem. Wynik ustawi kolejność backlogu 3–7.
+Przed pomiarem skopiuj bieżący .so do ~/gen9-wt-qwen35/base/libggml-gen9-<commit>.so (baza A/B nie może być nadpisywana).
 
-Baza A/B (K0, 6701419 na qwen35-gpu): ~/gen9-wt-qwen35/backend/build/ggml-backend/libggml-gen9.so z prefix
-~/gen9-wt-qwen35/prefix (gen9blas main 9677034); teksty == A4 bajtowo; suma 4 zdjęć 132–149 s.
+Baza A/B: ~/gen9-wt-qwen35/backend/build/ggml-backend/libggml-gen9.so (43acb1c, qwen35-gpu), prefix ~/gen9-wt-qwen35/prefix;
+4 zdjęcia 133–136 s, tg 6,9–8,1 tok/s, teksty K1_a (results/qwen35-k1-kp-2026-11-19/).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
-1. Poprawka progu elementwise: liczyć tokeny, nie wiersze (dotyczy norm per głowica, także przy partiach -np N).
+1. ~~Poprawka progu elementwise~~ ZROBIONE K1 (43acb1c).
 2. Profil czysty (bez swapu, CACHE 5000): udział GEMM / dekwantyzacji / operacji CPU / czekania w prefillu i w tg;
    liczba podziałów grafu na warstwę.
+2b. Zestaw jakości PRZED pierwszym kernelem zmieniającym numerykę (K1 zgubił „odwrócony STOP” na 000724): 12–20 zdjęć
+   (COCO val2017 + 2–3 zdjęcia z telefonu, bez osób prywatnych), dla każdego 3–6 kluczowych faktów (z podpisów COCO /
+   obejrzenia), ocena opisu: ile faktów obecnych + zmyślenia; referencja CPU raz do pliku. Miara jakości = suma faktów,
+   nie difflib.
 3. Model + kernel GEMM czytający Q4_K/Q5_K/Q6_K bezpośrednio (prefill, M ≥ 32): usuwa 7,1 GB FP16 i dekwantyzację.
    Wyjście: results/qgemm-model-2026-11-13.txt, results/skinny-q4k-model-2026-11-13.txt (lekcja: pętla ograniczona
    wydawaniem instrukcji, nie pamięcią).
@@ -53,3 +58,5 @@ Baza A/B (K0, 6701419 na qwen35-gpu): ~/gen9-wt-qwen35/backend/build/ggml-backen
   (docs/qwen35-gpu-plan.md, niezacommitowany); pętla przygotowana.
 - 2026-11-18 23:56 K0: worktree qwen35-gpu (blas + backend), build z main, A/B new/old/new: teksty == A4 bajtowo,
   czas w szumie (132/150/149 s na 4 zdjęcia); baza A/B ustalona (results/qwen35-k0-kp-2026-11-18.txt, 6701419 na qwen35-gpu).
+- 2026-11-19 00:07 K1: próg elementwise po tokenach (ew_tokens, 43acb1c na qwen35-gpu): 21 144 -> 136 podziałów bez
+  obejścia, tg 6,9–8,1, czas w szumie; teksty inne niż A4, na 000724 zgubiony „odwrócony STOP” -> dodany zestaw jakości (2b).
