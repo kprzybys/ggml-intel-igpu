@@ -21,19 +21,15 @@
 
 ## Następny krok
 
-K4 (backlog 2c): rozbicie ~14 s operacji CPU w prefillu (4 zdjęcia; teraz ~33 % z 43 s). Bez perf: mały program
-w C na ggml (link do ~/src/llama.cpp/build-cpu libggml-base/libggml-cpu), który buduje grafy pojedynczych operacji
-z kształtami Qwen3.5 dla prefillu 300 tokenów / 1040 łatek i mierzy je na backendzie CPU z 4 wątkami (mediana z 5):
-GATED_DELTA_NET (H_v 32, d 128, chunk llama.cpp), SSM_CONV (k 4, 8192 kan.), L2_NORM (q,k 16×128), ROPE IMROPE
-(Q 16×256, K 4×256, 64 wym.), FLASH_ATTN_EXT d256 (16/4, 300 tok.) i d64×16 (1040/1200 łatek), unary
-(sigmoid/softplus/silu/exp), GET_ROWS/CONCAT/TRANSPOSE/CPY delta netu — dokładne listy węzłów z grafu
-(GGML_SCHED_DEBUG=2 albo przegląd qwen35.cpp / delta-net-base.cpp / clip qwen3vl). Mnożenie przez liczbę warstw ×
-4 zdjęcia; suma ma wyjaśnić ~14 s (jeśli nie — luka: narzut podziałów/kopii między backendami). Przewidywanie przed
-pomiarem: FA d64 wizji 3–4 s, delta net (rekurencja+conv+l2+unary) 4–6 s, FA d256 < 1 s, reszta kopie/podziały.
-Bez GPU; harness przyda się też jako test poprawności kerneli (ta sama operacja na GEN9 vs CPU).
+K5: ten sam pomiar dla enkodera obrazu. Rozszerz tools/op_profile.cpp (worktree backend) o tryb wizji: mtmd
+(link -lmtmd, nagłówki tools/mtmd/mtmd.h + mtmd-helper.h), mtmd_context_params.cb_eval = cb, use_gpu = true,
+device = GEN9 (odpowiednik -mmdev GEN9), mtmd_helper_bitmap_init_from_file dla 4 zdjęć ~/vlm-gen9/images, mtmd_tokenize +
+mtmd_encode_chunk dla każdego (rozgrzewka na pierwszym), czas per operacja i per zdjęcie. Przewidywanie przed pomiarem:
+enkoder 4–5 s/zdjęcie = GEMM ~0,9 s (0,6 TFLOP / 650 GFLOPS) + dekwantyzacja 0 (F16 w cache) + FA d64×16 na CPU
+~1 s + reszta (CPY/ROPE/LN na GPU, podziały) — jeśli FA d64 > 2 s, pierwszy kernel = binarka attention d64 HKV 16.
+Bez GPU-locka nie uruchamiać (enkoder na GEN9).
 
-Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so (921e26b backend + 1876cfe blas); prefill 4 zdjęć 42,7–43,1 s,
-wall 126–131 s, teksty == K1_a.
+Baza A/B: ~/gen9-wt-qwen35/base/libggml-gen9-k3.so; prefill 4 zdjęć 42,7–43,1 s; tekst 300 tok. GEN9 5,9–6,2 s (K4).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -47,7 +43,9 @@ wall 126–131 s, teksty == K1_a.
    nie difflib.
 2a. ~~Q5_K na GPU~~ ZROBIONE K3 (1876cfe/921e26b): prefill −14,5 %, teksty bajtowo identyczne; zostaje 5,4 s
    dekwantyzacji (2,5 s kernele + ~2,9 s narzutu na użycie) -> argument za pozycją 3.
-2c. Rozbicie ~14 s operacji CPU (4 zdjęcia): harness ggml-cpu z kształtami Qwen3.5 (GATED_DELTA_NET, SSM_CONV,
+2c. ~~Rozbicie operacji CPU tekstu~~ ZROBIONE K4 (d697932, tools/op_profile): tekst poza GEMM ~1,3 s/zdjęcie;
+   enkoder ~4–5 s/zdjęcie niewyjaśniony -> K5. tg: kopie stanu ~8,5 ms/krok (6,5 %).
+   Było: Rozbicie ~14 s operacji CPU (4 zdjęcia): harness ggml-cpu z kształtami Qwen3.5 (GATED_DELTA_NET, SSM_CONV,
    L2_NORM, IMROPE, FA d256, FA d64×16 wizji, unary) -> kolejność 4–7. perf wymaga perf_event_paranoid ≤ 2 (pytanie
    do Karola, nie blokuje).
 2d. execbuf 834 µs CPU/wywołanie (K2; norma 7–28 µs), 10,9 obiektów/execbuf — 2,6 s na 4 zdjęcia.
@@ -75,3 +73,5 @@ wall 126–131 s, teksty == K1_a.
   (8,9 CPU — Q5_K bez ścieżki GPU) + CPU ops ~14 + execbuf 2,6 + inne GPU 3,5; następny K3: Q5_K na GPU.
 - 2026-11-19 00:25 K3: Q5_K na GPU (1876cfe blas, 921e26b backend): prefill 50,2 -> 42,7/43,1 s (−14,5 %), teksty == K1_a;
   przewidywane 39–41 — luka: ~4 ms narzutu na dekwantyzację przy użyciu (728×).
+- 2026-11-19 00:37 K4: tools/op_profile (d697932): tekst 300 tok. CPU 7,5–9,4 s / GEN9 5,9–6,2 s, operacje CPU poza GEMM
+  0,8–1,3 s (GDN 0,3–0,7, conv 0,1–0,2, FA d256 0,06–0,11); enkoder obrazu ~4–5 s/zdjęcie do rozbicia (K5).
