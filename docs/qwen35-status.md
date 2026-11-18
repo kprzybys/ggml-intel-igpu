@@ -21,9 +21,14 @@
 
 ## Następny krok
 
-K0: worktree `qwen35-gpu` w obu repo (`~/gen9-wt-qwen35/{blas,backend}`), build biblioteki + backendu z main na kp
-(README obu repo), sprawdzenie, że nowy `.so` w konfiguracji A4 daje te same teksty co `results/qwen35-vlm-kp-2026-11-18/A4.json`
-(bajtowo albo wyjaśnić różnicę) i podobny czas. To będzie baza A/B dla wszystkich dalszych kroków.
+K1 (backlog 1): poprawka progu elementwise w backendzie (worktree ~/gen9-wt-qwen35/backend, gałąź qwen35-gpu):
+liczyć tokeny zamiast ggml_nrows dla norm per głowica (kształt [d, heads, tokens]); najpierw odczyt gen9_supports_ew
+(ggml-gen9.cpp ~1726–1800) i lista operacji, które w tg (1 token) przechodzą próg 8 przy GEN9_EW_MIN_ROWS domyślnym.
+Przewidywanie przed pomiarem: bez GEN9_EW_MIN_ROWS podziały w tg ~400 (jak z obejściem), tg = A4, prefill bez zmian
+(normy prefillu dalej na GPU). Test: test-backend-ops dla RMS_NORM/L2_NORM/MUL, potem A/B z bazą K0 (teksty == A4).
+
+Baza A/B (K0, 6701419 na qwen35-gpu): ~/gen9-wt-qwen35/backend/build/ggml-backend/libggml-gen9.so z prefix
+~/gen9-wt-qwen35/prefix (gen9blas main 9677034); teksty == A4 bajtowo; suma 4 zdjęć 132–149 s.
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -46,3 +51,5 @@ K0: worktree `qwen35-gpu` w obu repo (`~/gen9-wt-qwen35/{blas,backend}`), build 
 
 - 2026-11-18: gp krok 1 (results/qwen35-vlm-gp-2026-11-18.txt, a6e06ec); kp baza 16 GB (bfa9ccb); plan Fable
   (docs/qwen35-gpu-plan.md, niezacommitowany); pętla przygotowana.
+- 2026-11-18 23:56 K0: worktree qwen35-gpu (blas + backend), build z main, A/B new/old/new: teksty == A4 bajtowo,
+  czas w szumie (132/150/149 s na 4 zdjęcia); baza A/B ustalona (results/qwen35-k0-kp-2026-11-18.txt, 6701419 na qwen35-gpu).
