@@ -22,17 +22,17 @@
 
 ## Następny krok
 
-K10 (model, bez GPU): kernel małych partii (N = 4–16 sekwencji, M = N) czytający wagi Q4_K / Q5_K / Q6_K bezpośrednio,
-wynik F32, dla MUL_MAT generowania Qwen3.5-4B (kształty: 2560→8192 qkv/q, 2560→4096 gate, 4096→2560 out, 2560→9216 ×2
-FFN, 9216→2560 down, 2560→1024 k/v; LM head 2560×248320 Q6_K zostaje na CPU albo osobno). Punkt wyjścia: bench/skinny_q4k.cl
-v2 (~/gen9-gpu-blas, results/skinny-q4k-model-2026-11-13.txt: FP32, lanes = tokeny, 160 GFLOPS, 38 % FP32, 5–7 GB/s
-odczytu). Model przed kodem: instrukcje na 16 wag (dekodowanie nibble/bit wysoki/skale, broadcast, mad FP16 SIMD16 vs
-FP32 SIMD8), budżet GRF (bez scratch!), bajty na krok (2,6 GB Q4_K_M), przewidywany czas kroku dla N = 4/8/16 vs CPU
-(N = 4: ~330 ms/krok, 12 tok/s; N = 8: ~850 ms, 9,4 tok/s) i vs cel ~300 ms/krok. Kryterium: jeśli model nie daje
-< 250 ms/krok przy N = 8, rozważyć poziom ISA (generator) od razu. Wynik: plik results/qwen35-k10-…-model.txt + decyzja
-o wariancie v3 (jedna zmiana względem v2).
+K11: mikrobenchmark kernela v3 (Q4_K, iloczyny FP16 SIMD16, lanes = 8 tokenów × 2 wiersze, przeniesienie FP32 co 32 k,
+skale przez asum jak v2) obok v2 (FP32) — nowy plik w worktree backend: bench/skinny_q4k_v3.cl + rozszerzenie
+bench/skinny_q4k.c (kopia z ~/ggml-intel-igpu/bench, main; nie ruszać oryginału), kształty Qwen3.5: 2560×8192, 2560×4096,
+4096×2560, 2560×9216, 9216×2560, 2560×1024; N = 4 i 8. Kolejność: (1) przewidywanie per kształt (K10: v3 ~2× v2 na
+mad) zapisane w results przed pomiarem; (2) poprawność vs FP64 wzór ggml (błąd vs v2 i vs ścieżka FP16); (3) ISA:
+ocloc disasm — liczba mad / nie-mad na blok, private_size/spill/scratch = 0 (inaczej cicho złe wyniki pod kcl);
+(4) pomiar naprzemienny v2/v3 pod gpu-lock kp. Kryterium: v3 ≥ 1,5× v2 i ≤ ~200 ms/krok sumarycznie dla Q4_K części
+(57 % wag) przeskalowanej do całości; inaczej -> generator ISA.
+Pułapka (skinny-q4k): intel_sub_group_block_read2 przeplata dwordy (lane l: [l], [l+8]).
 
-Baza: libggml-gen9-k7.so; najlepiej 4 naraz 25,0 s/zdjęcie (K8); 8 naraz z tg na CPU 27,1 s (K9).
+Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Model: results/qwen35-k10-smallbatch-model-2026-11-19.txt.
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -90,3 +90,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   dla N ≤ 16 bez nowego kernela. Referencja -np 4: CPU 27,7, GEN9 25,0 s/zdj. (nowy najlepszy, ~144/h).
 - 2026-11-19 01:22 K9 (3a886c3): -np 8 tg CPU 27,1 s/zdj. (gorzej niż -np 4); tg GPU z cache FP16 = swap (nieważny,
   przerwany) -> kernel małych partii czytający Q4/Q5/Q6 warunkiem tg na GPU przy 16 GB z pulpitem.
+- 2026-11-19 01:17 K10 (e551c26): model kernela małych partii — v2 FP32 357 ms/krok (za wolno), v3 FP16 SIMD16 ~180–200 ms;
+  następny: mikrobenchmark v3 na kształtach Qwen3.5 (K11).
