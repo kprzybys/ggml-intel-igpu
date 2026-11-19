@@ -1,0 +1,17 @@
+# Qwen3-Embedding-0.6B Q8_0 embeddings on the Tiger Lake UHD G4 test host (i3-1115G4 2C/4T, 48 EU, 2x DDR4-2667)
+# GEN9 backend (this repo, unchanged) on gen9-gpu-blas branch gen12 47aee5d (kcl on Gen12LP, OpenCL C kernels only:
+# no assembler attention on Gen12, so flash attention runs on ggml-cpu) vs llama.cpp Vulkan (Mesa ANV 26.1.6).
+# llama.cpp 2cbe0ec, llama-server flags of kp-docsearch: -c 8192 -np 4 -b 512 -ub 512 -fa on --pooling last -t 4;
+# GEN9: -ngl 0 -ot ^gen9_load_backends_only$=CPU, KCL_CTX_PRIORITY=-512 GEN9BLAS_MAX_LAUNCH_MS=30; Vulkan: -ngl 99.
+# bench/embed_rate.py: 32 texts of ~1200 characters per request (kp-docsearch corpus.json), 5 minutes, after 1 warm-up batch.
+# Control vector: CONTROL_TEXT of kp-docsearch against its reference vectors (embed_control.json).
+#
+# path     fragments/h  tok/s   CPU cores  first batch  control cos vs gen9 (kp)  vs cpu    GPU resets
+# GEN9     4578         517.5   3.28       27.1 s       0.999997                  0.999509  0
+# Vulkan   4784         540.8   0.21       25.8 s       0.999557                  0.999694  0
+# (UHD 620 laptop, same method, 2026-11-15: GEN9 3680, GEN9 without GPU attention 2759, CPU 1117 fragments/h)
+#
+# Kernel time over a 2-minute profiled run (KCL_PROFILE_KERNELS=1): hgemm_kc_v 66.9 s of ~74 s; rms_norm 2.0, pk_a3_f32v
+# 1.7, swiglu_pack 1.7, epilog 0.8, binop 0.6, rope 0.5, dequant (once) 0.04 s. Attention: on the CPU ("FA declined:
+# shape/no binary"), which is why the CPU use is 3.3 of 4 threads.
+# A first run at 1659 fragments/h is discarded: the Vulkan build was compiling on the same two cores.
