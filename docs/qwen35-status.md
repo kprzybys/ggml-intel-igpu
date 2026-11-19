@@ -22,18 +22,18 @@
 
 ## Następny krok
 
-K16: backend — MUL_MAT z wagami Q4_K/Q5_K/Q6_K dla małych porcji przez gen9blas_mm_q_small (worktree backend, gałąź
-qwen35-gpu, ggml-gen9.cpp). Najpierw odczyt: supports_op MUL_MAT (próg batch<GEN9_MIN_BATCH, typy), ścieżka wykonania
-MUL_MAT (gdzie wybierany jest packed cache / dekwantyzacja), jak backend trzyma uchwyty wag (cache po tensorze), gdzie są
-dane wag (bufor CPU/mmap — W musi być wskaźnikiem hosta, wiersze 16 B dla Q4_K/Q5_K).
-Projekt: nowy warunek — src0 typu Q4_K/Q5_K/Q6_K (waga 2-D), src1 F32 ciągły, M = ne1 w [GEN9_QSMALL_MIN (dom. 3) .. 8],
-K % 256 == 0, N % 4 == 0 -> GPU przez qweight (uchwyt w mapie tensor -> gen9blas_qweight, tworzony przy pierwszym
-użyciu; Q6_K przepakowany raz); M = 1–2 zostaje na CPU (krok CPU ~134 ms/token < ~324 ms GPU). Licznik w GEN9_INFO
-(„MUL_MAT small-batch Q: n, czas”). Test: test-backend-ops MUL_MAT type_a=q4_K/q5_K/q6_K z n = 3..8 (dopisać kształty?
-— sprawdzić, czy istniejące testy obejmują n 3–8; jeśli nie, mały test w backendzie jak test_attn). Przewidywanie zapisać.
-Potem K17: e2e -np 8 (8 zdjęć) z tg na GPU tą ścieżką, CACHE prefillu zmniejszony tak, by nie było swapu.
+(Pętla zatrzymana 2026-11-19 ~08:00 na prośbę Karola, w czystym miejscu: wszystko zacommitowane, kp wolny, kpds działa.)
 
-Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Biblioteka: gen9blas_mm_q_small (ae274c5), 1,9–3,2 ms/wywołanie (K15).
+K16c (wznowienie): powtórka pomiaru N = 8 NA ZASILANIU SIECIOWYM (sprawdzić /sys/class/power_supply/A*/online = 1 i
+taktowanie przed każdym przebiegiem), naprzemiennie 2 rundy: (a) qsmall: libggml-gen9-k16b.so, GEN9_CACHE_MB=5000;
+(b) czysta baza CPU: ten sam .so, GEN9_QSMALL=0 GEN9_MIN_BATCH=16 (wtedy M = 8 nie idzie na GPU). NSEQ=8 op_profile
+64 48 + N = 4 dla porównania. Przewidywanie: (a) ~800–1000 ms/krok, (b) ~1400 ms. Potem rozliczyć, czemu mm_q_small w
+backendzie to ~535 ms/krok przy ~324 ms kerneli w bench (201 wywołań: czekanie po każdym, pakowanie At na hoście,
+userptr Y) — kandydat: zgłaszać wywołania bez czekania (GEN9_MM_NOWAIT-podobnie) w obrębie podziału grafu.
+Potem K17: e2e -np 8 (8 zdjęć) z llama_vlm_par.py.
+
+Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Backend z mm_q_small: ~/gen9-wt-qwen35/base/libggml-gen9-k16b.so (e642fd2
+backend + 345b741 blas, prefix ~/gen9-wt-qwen35/prefix).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -103,3 +103,6 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   kernela przy N ≤ 8 -> następny: integracja w bibliotece (K15).
 - 2026-11-19 02:12 K15 (ae274c5 blas, 4395474 backend): gen9blas_mm_q_small w bibliotece — poprawne pod kcl dla Q4/Q5/Q6,
   M 1–8, narzut 0,15–0,25 ms/wywołanie; następny: backend MUL_MAT (K16).
+- 2026-11-19 08:00 K16 (e642fd2 backend, 345b741 blas): mm_q_small w backendzie dla 3–8 tokenów, sumy kontrolne zgodne;
+  fuzja FFN/QKV omija małe partie; przepakowanie Q6_K w pasmach. Czasy K16b nieważne (odłączone zasilanie) — K16c.
+  Pętla zatrzymana na prośbę Karola.
