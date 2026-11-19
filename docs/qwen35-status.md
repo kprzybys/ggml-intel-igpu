@@ -22,17 +22,17 @@
 
 ## Następny krok
 
-K11: mikrobenchmark kernela v3 (Q4_K, iloczyny FP16 SIMD16, lanes = 8 tokenów × 2 wiersze, przeniesienie FP32 co 32 k,
-skale przez asum jak v2) obok v2 (FP32) — nowy plik w worktree backend: bench/skinny_q4k_v3.cl + rozszerzenie
-bench/skinny_q4k.c (kopia z ~/ggml-intel-igpu/bench, main; nie ruszać oryginału), kształty Qwen3.5: 2560×8192, 2560×4096,
-4096×2560, 2560×9216, 9216×2560, 2560×1024; N = 4 i 8. Kolejność: (1) przewidywanie per kształt (K10: v3 ~2× v2 na
-mad) zapisane w results przed pomiarem; (2) poprawność vs FP64 wzór ggml (błąd vs v2 i vs ścieżka FP16); (3) ISA:
-ocloc disasm — liczba mad / nie-mad na blok, private_size/spill/scratch = 0 (inaczej cicho złe wyniki pod kcl);
-(4) pomiar naprzemienny v2/v3 pod gpu-lock kp. Kryterium: v3 ≥ 1,5× v2 i ≤ ~200 ms/krok sumarycznie dla Q4_K części
-(57 % wag) przeskalowanej do całości; inaczej -> generator ISA.
-Pułapka (skinny-q4k): intel_sub_group_block_read2 przeplata dwordy (lane l: [l], [l+8]).
+K12: co ogranicza skinny_q4k v2 (90–133 GFLOPS, 22–32 % FP32, wagi 1,7–3,3 GB/s; v3 FP16 nic nie dał, FREEZE 2× wolniej).
+Dwa celowane warianty diagnostyczne (bench/skinny_q4k.cl w worktree backend, makro FREEZE): FREEZE=2 = bez odczytu wag w
+pętli (raw_/sm_ z jednego odczytu przed pętlą, wynik bez znaczenia) -> sufit obliczeń; aktywacje bez zmian. Plus liczniki
+OA (docs/isa-notes.md, perf_stream_paranoid = 0 na kp: EU active / EU stall / L3 throughput) dla v2 RW4 i FREEZE=2 na
+8192×2560 i 2560×9216, KT 8. Przewidywanie przed pomiarem: jeśli FREEZE=2 ≥ 2× szybszy -> wąskie gardło w dostępie do
+wag (układ: wiersze 1440 B od siebie, 2 send na wiersz-blok; naprawa = przepakowanie Q4_K raz przy ładowaniu do układu
+z odczytem blokowym wielu wierszy — wagi i tak trzymamy w pamięci GPU, kosztem jednorazowym); jeśli < 1,3× -> pętla
+obliczeń (instrukcje dekodowania/rozgłaszania) -> generator ISA.
+Licznik „bez postępu w sprawie kernela małych partii”: K11 (obalone) = 1; po 3 krokach bez postępu — stop i pytanie.
 
-Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Model: results/qwen35-k10-smallbatch-model-2026-11-19.txt.
+Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -92,3 +92,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   przerwany) -> kernel małych partii czytający Q4/Q5/Q6 warunkiem tg na GPU przy 16 GB z pulpitem.
 - 2026-11-19 01:17 K10 (e551c26): model kernela małych partii — v2 FP32 357 ms/krok (za wolno), v3 FP16 SIMD16 ~180–200 ms;
   następny: mikrobenchmark v3 na kształtach Qwen3.5 (K11).
+- 2026-11-19 01:32 K11 (d9f03b1): v3 FP16 0,67–1,00× v2 (przewidziane 1,21–1,28×, obalone — nie FPU); v2 dziś
+  90–133 GFLOPS; RW 8 spill pod obecnym IGC; FREEZE 2× wolniej (wzorzec dostępu) -> K12 diagnostyka bez odczytu wag + OA.
