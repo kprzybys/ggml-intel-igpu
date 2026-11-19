@@ -22,17 +22,17 @@
 
 ## Następny krok
 
-K9: generowanie partią N = 8 na GPU istniejącymi kernelami. Przygotowanie: 8 zdjęć (4 obecne + 4 kolejne z COCO val2017
-do ~/vlm-gen9/images8, ten sam rozmiar ~640 px; albo 4 × 2 kopie — prompt i obraz identyczne dają ten sam tekst, do
-pomiaru czasu wystarczy, ale kopie można dzielić w cache promptu: cache_prompt false w kliencie). Konfiguracja:
-llama-server -np 8 -c 16384, GEN9_MIN_BATCH ≤ 8 (np. 4) żeby MUL_MAT z M = N szły na GPU, GEN9_CACHE_MB ~8000 (cały
-tekst FP16 + wizja), GEN9_INFO, vmstat (swap > 20 s = przebieg do powtórki / mniejszy budżet), RSS i page cache.
-Przewidywanie zapisać przed pomiarem (model K8: ~300 ms/krok + CPU ops ~14 ms × N ≈ 410 ms/krok dla 8 sekw. ≈ 19,5
-tok/s łącznie; paczka 8 zdjęć ≈ prefill 8 × ~9 s + 160 kroków × 0,41 s ≈ 72 + 66 = ~140 s ≈ 17–18 s/zdjęcie).
-Porównanie: ta sama paczka 8 z obecną konfiguracją (MIN_BATCH domyślne -> tg partią na CPU).
-Uwaga: -np 8 dzieli wątki CPU i pamięć KV; sprawdzić, że opisy dalej poprawne (fragmenty).
+K10 (model, bez GPU): kernel małych partii (N = 4–16 sekwencji, M = N) czytający wagi Q4_K / Q5_K / Q6_K bezpośrednio,
+wynik F32, dla MUL_MAT generowania Qwen3.5-4B (kształty: 2560→8192 qkv/q, 2560→4096 gate, 4096→2560 out, 2560→9216 ×2
+FFN, 9216→2560 down, 2560→1024 k/v; LM head 2560×248320 Q6_K zostaje na CPU albo osobno). Punkt wyjścia: bench/skinny_q4k.cl
+v2 (~/gen9-gpu-blas, results/skinny-q4k-model-2026-11-13.txt: FP32, lanes = tokeny, 160 GFLOPS, 38 % FP32, 5–7 GB/s
+odczytu). Model przed kodem: instrukcje na 16 wag (dekodowanie nibble/bit wysoki/skale, broadcast, mad FP16 SIMD16 vs
+FP32 SIMD8), budżet GRF (bez scratch!), bajty na krok (2,6 GB Q4_K_M), przewidywany czas kroku dla N = 4/8/16 vs CPU
+(N = 4: ~330 ms/krok, 12 tok/s; N = 8: ~850 ms, 9,4 tok/s) i vs cel ~300 ms/krok. Kryterium: jeśli model nie daje
+< 250 ms/krok przy N = 8, rozważyć poziom ISA (generator) od razu. Wynik: plik results/qwen35-k10-…-model.txt + decyzja
+o wariancie v3 (jedna zmiana względem v2).
 
-Baza: libggml-gen9-k7.so; 4 naraz 25,0 s/zdjęcie (K8).
+Baza: libggml-gen9-k7.so; najlepiej 4 naraz 25,0 s/zdjęcie (K8); 8 naraz z tg na CPU 27,1 s (K9).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -55,7 +55,7 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
    L2_NORM, IMROPE, FA d256, FA d64×16 wizji, unary) -> kolejność 4–7. perf wymaga perf_event_paranoid ≤ 2 (pytanie
    do Karola, nie blokuje).
 2d. execbuf 834 µs CPU/wywołanie (K2; norma 7–28 µs), 10,9 obiektów/execbuf — 2,6 s na 4 zdjęcia.
-3. Model + kernel GEMM czytający Q4_K/Q5_K/Q6_K bezpośrednio (prefill, M ≥ 32): usuwa 7,1 GB FP16 i dekwantyzację.
+3. (K9: dla tg partią WARUNEK — K10.) Model + kernel GEMM czytający Q4_K/Q5_K/Q6_K bezpośrednio (prefill, M ≥ 32): usuwa 7,1 GB FP16 i dekwantyzację.
    Wyjście: results/qgemm-model-2026-11-13.txt, results/skinny-q4k-model-2026-11-13.txt (lekcja: pętla ograniczona
    wydawaniem instrukcji, nie pamięcią).
 4. Operacje delta net na GPU w jednym zgłoszeniu z GEMM: SSM_CONV (k=4) + SiLU, L2_NORM q/k, GATED_DELTA_NET
@@ -88,3 +88,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   NMSE 2e-13; pułapka: nowa binarka attention wymaga wpisu w 4 miejscach (Makefile, CMake ATTN_TOKC, bins[], lib/gen_kernels.py).
 - 2026-11-19 01:02 K8: model kerneli Q (79b72dc): prefill fused ~−1,2 s/zdj. drogo; tg partią na GPU z cache FP16 ~300 ms/krok
   dla N ≤ 16 bez nowego kernela. Referencja -np 4: CPU 27,7, GEN9 25,0 s/zdj. (nowy najlepszy, ~144/h).
+- 2026-11-19 01:22 K9 (3a886c3): -np 8 tg CPU 27,1 s/zdj. (gorzej niż -np 4); tg GPU z cache FP16 = swap (nieważny,
+  przerwany) -> kernel małych partii czytający Q4/Q5/Q6 warunkiem tg na GPU przy 16 GB z pulpitem.
