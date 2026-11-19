@@ -22,17 +22,18 @@
 
 ## Następny krok
 
-K13: skinny_q4k v4 = v2 z jedną zmianą: aktywacje w układzie przeplecionym po tokenach At[k][t] (K × 8 F32; w harnessie
-przygotowane na hoście, w integracji mały kernel przepakowujący raz na krok), odczyt przez intel_sub_group_block_read8
-(lane = token, jeden send = 8 kolejnych k × 8 tokenów = 256 B ciągłe) zamiast vload16 per lane z wiersza tokenu.
-asum per pod-blok jak w v2 (suma 32 wartości lane). Przewidywanie (K12): 8192×2560 KT 8: 3,6 -> ~1,0–1,5 ms; ISA przed
-pomiarem: liczba send (oczekiwane ~4 block_read8 na pod-blok zamiast 2 vload16 = 16 linii), spill 0 dla RW 4 i 6,
-sprawdzić RW 8 (mniej rejestrów na aktywacje?). Poprawność vs FP64 jak v2. Pomiar naprzemienny v2/v4, 6 kształtów, KT 8 i 4.
-Pułapka: intel_sub_group_block_read2/4/8 przeplata dwordy (lane l dostaje [l], [l+8], [l+16]…) — to tu zgodne z [k][t]:
-lane t dostaje k0+0, k0+1, … przy wierszach po 8 tokenów (sprawdzić na małym przykładzie).
-Licznik „bez postępu w sprawie kernela małych partii”: K11 obalone, K12 przyczyna wskazana (częściowy postęp) -> 1.
+K14: v4 dla Q5_K i Q6_K (43 % wag kroku generowania: Q5_K attn_qkv/ssm_out, Q6_K ffn_down/attn_v) w bench/skinny_q4k.cl
+(nowe kernele skinny_q5k_t4 / skinny_q6k_t4, ten sam szkielet: lane = token, aktywacje At[k][t] block_read8, skale przez
+asum). Formaty: Q5_K blok 176 B (d, dmin, scales[12] jak Q4_K, qh[32] @16, qs[128] @48 — bit wysoki bit 2·grp+hi z qh[k%32]);
+Q6_K blok 210 B (ql[128], qh[64], scales int8[16] @192, d @208; wartość = d·sc[k/16]·(q6 − 32), bez min -> zamiast asum
+stała −32 wchodzi do sumy: d·sc·(Σ q·a − 32·Σ a) per 16 wartości). Harness: generator bloków Q5_K/Q6_K + referencja FP64
+z wzoru ggml (jak dla Q4_K). Przewidywanie przed pomiarem z ISA (instrukcje na wagę: Q5_K +bit wysoki ~+0,25–0,5 instr.,
+Q6_K 2 bity z qh + skala co 16 ~+0,5) -> czas względem Q4_K na tym samym kształcie. Spill 0 przy RW 4.
+Potem K15: integracja (biblioteka: kernele + gen9blas_* API; backend: MUL_MAT 1 < M ≤ 8 dla wag Q4_K/Q5_K/Q6_K czytanych
+bezpośrednio przez userptr, przepakowanie aktywacji do [k][8]).
+Licznik „bez postępu” w sprawie kernela małych partii: wyzerowany (K13: 2,0–2,1×).
 
-Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8).
+Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Kernel: v4 Q4_K 8192×2560 KT 8 = 1,72 ms (K13).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -96,3 +97,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   90–133 GFLOPS; RW 8 spill pod obecnym IGC; FREEZE 2× wolniej (wzorzec dostępu) -> K12 diagnostyka bez odczytu wag + OA.
 - 2026-11-19 01:40 K12 (1b3a3d1): diagnostyka FREEZE zniekształcona przez IGC (spill / usunięta praca); aktywacje = 93 %
   bajtów, odczyt rozproszony ~46 GB/s -> v4 z aktywacjami [k][t] i odczytem blokowym (K13).
+- 2026-11-19 01:50 K13 (b9c3f0c): skinny v4 (aktywacje [k][t], block_read8) 2,0–2,1× v2 przy 8 tokenach; ograniczony
+  wydawaniem (~2 instr./wagę), krok 4B ~290 ms kernela -> projekcja ~19 tok/s przy N = 8 (CPU 12).
