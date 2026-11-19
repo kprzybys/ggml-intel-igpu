@@ -25,7 +25,8 @@
 K12: co ogranicza skinny_q4k v2 (90–133 GFLOPS, 22–32 % FP32, wagi 1,7–3,3 GB/s; v3 FP16 nic nie dał, FREEZE 2× wolniej).
 Dwa celowane warianty diagnostyczne (bench/skinny_q4k.cl w worktree backend, makro FREEZE): FREEZE=2 = bez odczytu wag w
 pętli (raw_/sm_ z jednego odczytu przed pętlą, wynik bez znaczenia) -> sufit obliczeń; aktywacje bez zmian. Plus liczniki
-OA (docs/isa-notes.md, perf_stream_paranoid = 0 na kp: EU active / EU stall / L3 throughput) dla v2 RW4 i FREEZE=2 na
+OA (docs/isa-notes.md; UWAGA: na kp dev.i915.perf_stream_paranoid = 1 (2026-11-19), OA wymaga 0 = zmiana systemowa,
+decyzja Karola — bez niej sam wariant FREEZE=2: EU active / EU stall / L3 throughput) dla v2 RW4 i FREEZE=2 na
 8192×2560 i 2560×9216, KT 8. Przewidywanie przed pomiarem: jeśli FREEZE=2 ≥ 2× szybszy -> wąskie gardło w dostępie do
 wag (układ: wiersze 1440 B od siebie, 2 send na wiersz-blok; naprawa = przepakowanie Q4_K raz przy ładowaniu do układu
 z odczytem blokowym wielu wierszy — wagi i tak trzymamy w pamięci GPU, kosztem jednorazowym); jeśli < 1,3× -> pętla
