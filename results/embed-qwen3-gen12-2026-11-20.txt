@@ -15,3 +15,9 @@
 # 1.7, swiglu_pack 1.7, epilog 0.8, binop 0.6, rope 0.5, dequant (once) 0.04 s. Attention: on the CPU ("FA declined:
 # shape/no binary"), which is why the CPU use is 3.3 of 4 threads.
 # A first run at 1659 fragments/h is discarded: the Vulkan build was compiling on the same two cores.
+#
+# 2026-11-20, attention on the GPU (gen9-gpu-blas gen12: asm/attn.cl compiled by IGC for Gen12 with -DCLMASK, no
+# backend change): 5 min, same method; Vulkan repeated back-to-back.
+# GEN9 + GPU attention  5673 fragments/h  655.7 tok/s  CPU 2.84 cores  control cos 0.999997  GPU resets 0
+# Vulkan (repeat)       4796 fragments/h  542.1 tok/s  CPU 0.21 cores
+# -> GEN9 +18 % over Vulkan. Attention: 4368 runs, 217 GFLOPS incl. pinning/submit/wait. CPU use still high (open).
