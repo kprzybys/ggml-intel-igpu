@@ -22,20 +22,18 @@
 
 ## Następny krok
 
-K15: integracja kerneli małych partii do biblioteki (~/gen9-wt-qwen35/blas, gałąź qwen35-gpu). Najpierw odczyt, jak
-biblioteka buduje kernele z lib/kernels/*.cl (gen_kernels.py, lista kerneli, kontrola spill/scratch) i jak wygląda
-API dla wag Q (gen9blas_pack_b_q, packed.c, gen9blas_ml.h). Projekt (zapisać przed kodem w results):
-- nowy plik lib/kernels/skinny_q.cl: skinny_q4k_t4 / q5k_t4 / q6k_t4 (z bench/skinny_q4k.cl), RW 4, KT 8, SPLIT jako
-  argument lub stała; kernel przepakowania aktywacji F32 M×K -> At[K][8] (zera dla t ≥ M); kernel przepakowania Q6_K
-  210 -> 224 B (raz na wagę, wynik w buforze GPU jak packed B).
-- API (gen9blas_ml.h, niestabilna część): gen9blas_mm_q_small(qtype, K, N, W (host ptr, wiersze row_bytes), M ≤ 8,
-  A F32 M×K, lda, Y F32 M×N, ldy) -> GEN9BLAS_DECLINED gdy nieobsługiwane; dla Q6_K uchwyt przepakowanej wagi
-  (gen9blas_qweight *gen9blas_qweight_prepare(qtype, K, N, W, row_bytes) + free), Q4_K/Q5_K czytane przez userptr wprost.
-- test w bibliotece (tests/ albo bench) vs referencja FP64 z ggml, kształty Qwen3.5, M = 1..8; spill/scratch 0 pod kcl
-  (gen_kernels.py odrzuca). Pod kcl (nie NEO!) — wynik musi być identyczny z bench (NEO).
-Potem K16: backend MUL_MAT dla 1 < M ≤ 8 (próg), wagi Q4_K/Q5_K/Q6_K bez kopii FP16; test-backend-ops; K17: -np 8 e2e.
+K16: backend — MUL_MAT z wagami Q4_K/Q5_K/Q6_K dla małych porcji przez gen9blas_mm_q_small (worktree backend, gałąź
+qwen35-gpu, ggml-gen9.cpp). Najpierw odczyt: supports_op MUL_MAT (próg batch<GEN9_MIN_BATCH, typy), ścieżka wykonania
+MUL_MAT (gdzie wybierany jest packed cache / dekwantyzacja), jak backend trzyma uchwyty wag (cache po tensorze), gdzie są
+dane wag (bufor CPU/mmap — W musi być wskaźnikiem hosta, wiersze 16 B dla Q4_K/Q5_K).
+Projekt: nowy warunek — src0 typu Q4_K/Q5_K/Q6_K (waga 2-D), src1 F32 ciągły, M = ne1 w [GEN9_QSMALL_MIN (dom. 3) .. 8],
+K % 256 == 0, N % 4 == 0 -> GPU przez qweight (uchwyt w mapie tensor -> gen9blas_qweight, tworzony przy pierwszym
+użyciu; Q6_K przepakowany raz); M = 1–2 zostaje na CPU (krok CPU ~134 ms/token < ~324 ms GPU). Licznik w GEN9_INFO
+(„MUL_MAT small-batch Q: n, czas”). Test: test-backend-ops MUL_MAT type_a=q4_K/q5_K/q6_K z n = 3..8 (dopisać kształty?
+— sprawdzić, czy istniejące testy obejmują n 3–8; jeśli nie, mały test w backendzie jak test_attn). Przewidywanie zapisać.
+Potem K17: e2e -np 8 (8 zdjęć) z tg na GPU tą ścieżką, CACHE prefillu zmniejszony tak, by nie było swapu.
 
-Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Kernele bench: Q4 1,71 / Q5 2,05 / Q6 2,22 ms na 8192×2560 KT 8 (K14).
+Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8). Biblioteka: gen9blas_mm_q_small (ae274c5), 1,9–3,2 ms/wywołanie (K15).
 
 ## Backlog (kolejność do weryfikacji modelem; przestawiaj według danych)
 
@@ -103,3 +101,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   wydawaniem (~2 instr./wagę), krok 4B ~290 ms kernela -> projekcja ~19 tok/s przy N = 8 (CPU 12).
 - 2026-11-19 01:57 K14 (2c4053e): v4 Q5_K (1,20× Q4) i Q6_K (1,30×, bloki 224 B) poprawne; projekcja kroku 4B ~324 ms
   kernela przy N ≤ 8 -> następny: integracja w bibliotece (K15).
+- 2026-11-19 02:12 K15 (ae274c5 blas, 4395474 backend): gen9blas_mm_q_small w bibliotece — poprawne pod kcl dla Q4/Q5/Q6,
+  M 1–8, narzut 0,15–0,25 ms/wywołanie; następny: backend MUL_MAT (K16).
