@@ -22,16 +22,15 @@
 
 ## Następny krok
 
-K12: co ogranicza skinny_q4k v2 (90–133 GFLOPS, 22–32 % FP32, wagi 1,7–3,3 GB/s; v3 FP16 nic nie dał, FREEZE 2× wolniej).
-Dwa celowane warianty diagnostyczne (bench/skinny_q4k.cl w worktree backend, makro FREEZE): FREEZE=2 = bez odczytu wag w
-pętli (raw_/sm_ z jednego odczytu przed pętlą, wynik bez znaczenia) -> sufit obliczeń; aktywacje bez zmian. Plus liczniki
-OA (docs/isa-notes.md; UWAGA: na kp dev.i915.perf_stream_paranoid = 1 (2026-11-19), OA wymaga 0 = zmiana systemowa,
-decyzja Karola — bez niej sam wariant FREEZE=2: EU active / EU stall / L3 throughput) dla v2 RW4 i FREEZE=2 na
-8192×2560 i 2560×9216, KT 8. Przewidywanie przed pomiarem: jeśli FREEZE=2 ≥ 2× szybszy -> wąskie gardło w dostępie do
-wag (układ: wiersze 1440 B od siebie, 2 send na wiersz-blok; naprawa = przepakowanie Q4_K raz przy ładowaniu do układu
-z odczytem blokowym wielu wierszy — wagi i tak trzymamy w pamięci GPU, kosztem jednorazowym); jeśli < 1,3× -> pętla
-obliczeń (instrukcje dekodowania/rozgłaszania) -> generator ISA.
-Licznik „bez postępu w sprawie kernela małych partii”: K11 (obalone) = 1; po 3 krokach bez postępu — stop i pytanie.
+K13: skinny_q4k v4 = v2 z jedną zmianą: aktywacje w układzie przeplecionym po tokenach At[k][t] (K × 8 F32; w harnessie
+przygotowane na hoście, w integracji mały kernel przepakowujący raz na krok), odczyt przez intel_sub_group_block_read8
+(lane = token, jeden send = 8 kolejnych k × 8 tokenów = 256 B ciągłe) zamiast vload16 per lane z wiersza tokenu.
+asum per pod-blok jak w v2 (suma 32 wartości lane). Przewidywanie (K12): 8192×2560 KT 8: 3,6 -> ~1,0–1,5 ms; ISA przed
+pomiarem: liczba send (oczekiwane ~4 block_read8 na pod-blok zamiast 2 vload16 = 16 linii), spill 0 dla RW 4 i 6,
+sprawdzić RW 8 (mniej rejestrów na aktywacje?). Poprawność vs FP64 jak v2. Pomiar naprzemienny v2/v4, 6 kształtów, KT 8 i 4.
+Pułapka: intel_sub_group_block_read2/4/8 przeplata dwordy (lane l dostaje [l], [l+8], [l+16]…) — to tu zgodne z [k][t]:
+lane t dostaje k0+0, k0+1, … przy wierszach po 8 tokenów (sprawdzić na małym przykładzie).
+Licznik „bez postępu w sprawie kernela małych partii”: K11 obalone, K12 przyczyna wskazana (częściowy postęp) -> 1.
 
 Baza: najlepiej 4 naraz 25,0 s/zdjęcie (K8).
 
@@ -95,3 +94,5 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
   następny: mikrobenchmark v3 na kształtach Qwen3.5 (K11).
 - 2026-11-19 01:32 K11 (d9f03b1): v3 FP16 0,67–1,00× v2 (przewidziane 1,21–1,28×, obalone — nie FPU); v2 dziś
   90–133 GFLOPS; RW 8 spill pod obecnym IGC; FREEZE 2× wolniej (wzorzec dostępu) -> K12 diagnostyka bez odczytu wag + OA.
+- 2026-11-19 01:40 K12 (1b3a3d1): diagnostyka FREEZE zniekształcona przez IGC (spill / usunięta praca); aktywacje = 93 %
+  bajtów, odczyt rozproszony ~46 GB/s -> v4 z aktywacjami [k][t] i odczytem blokowym (K13).
