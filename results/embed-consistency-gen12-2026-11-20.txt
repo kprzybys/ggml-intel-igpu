@@ -25,3 +25,12 @@ Control vector (FA_MIN_NQ=1): gen9 0.999651, cpu 0.999582 (the control text is s
 300 fragments vs the FP16 path: cosine min 0.999437, p1 0.999480, mean 0.999641, < 0.999: 0; queries min 0.999150;
 top-10 overlap all-new 0.980 (25/30 10/10, top-1 0.90), new queries on the old index 0.990, half re-embedded 0.993.
 test_attn with GEN9_FA_MIN_NQ=1: n_q 1, 8, 16, 31 causal, 16 at depth 500, 16 full: NMSE <= 2.3e-13, all on the GPU.
+
+## Gen9 (second UHD 620 machine, i5-8265U), 17:11-17:22, -t 2 (kp-docsearch's setting there), FP16 path (no DP4a)
+## deployed kp-docsearch files (backend 2c4bd2d6, libgen9blas 781cef9a) vs this commit's backend with
+## GEN9_FA_MIN_NQ=1 GEN9_MIN_BATCH=1 (same libgen9blas)
+                         alone vs requests of 32           throughput (2 min)        declined to ggml-cpu
+deployed                 83/100 identical, min 0.999729    3672 fragments/h, CPU 0.98  MUL_MAT 4704, FA n_q 700
+GEN9_FA_MIN_NQ=1 + MB=1  83/100 identical, min 0.999997    3719 fragments/h, CPU 0.97  0, 0
+new vs deployed (requests of 32): 83/100 identical, cosine min 0.999727, mean 0.999995; control vs gen9 0.999996.
+On Gen9 at -t 2 the change is about consistency, not speed (+1 %, noise).
