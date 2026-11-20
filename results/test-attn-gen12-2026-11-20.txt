@@ -56,4 +56,5 @@ Qwen3 n_q 16                                                       declined: n_q
 - Fixed cost per node ~0.3 ms (n 32): about half of HD 530's 0.6 ms. The GPU wins from n ~ 100 (causal); the n_q < 32
   cut-off is too low here as well. Typical chunk (~430 tokens): ~2.2x the 4-thread CPU, long prompts 3.2-3.3x.
 - Peak 378 GFLOPS (FP16 work, 21 % of the measured 1811 FP16 FMA peak; HD 530 reached 290-300).
+  Correction 2026-11-21: the kernel accumulates in FP32 (SIMD8 FP32 `mad`), so against the measured 945 GFLOPS FP32 peak it is 40 %, not 21 % (kernel review, attention.md section 4).
 - Only the Qwen3 shape has a Gen12 binary; whisper (D 64) and Qwen2.5-7B (G 7) fall back cleanly.

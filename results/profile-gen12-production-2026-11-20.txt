@@ -27,6 +27,8 @@ Decoding MUL_MATs mostly declined to ggml-cpu (306578 of 316482 asked; batch bel
   submissions across ops) and cached userptr pinning keep results bit-identical.
 - OCR: half of the wall time is the attention kernel itself; its FP32 SIMD8 loop runs at ~25 % of the FP32 peak, so a
   faster attention kernel (FP16 or a better FP32 schedule) is the OCR lever; the call overhead is negligible there.
+  Correction 2026-11-21: the first bullet's 32 % idle is superseded by "Corrected reading" below (about 15 % GPU-side time between kernels,
+  about 17 % host time; fewer waits alone do not help); see also gen9-gpu-blas `docs/kernel-lessons.md` section 5.
 
 ## No-wait prefill test (20:48-20:55): GEN9_MM_NOWAIT=1 GEN9_MM_NOWAIT_M=4096 (new variable, default 16), A/B/A, 2 min each
 A1 6987 / B 7069 / A2 6957 fragments/h (+1 %); control vector identical in all three; 0 FP16 overflows.

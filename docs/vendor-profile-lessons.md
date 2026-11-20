@@ -37,7 +37,7 @@ Usable for any model OpenVINO runs.
 of the form `y = act(x W + b) + residual`. One parametric GEMM epilogue (bias; GELU or SiLU / SwiGLU gate; residual)
 covers: whisper / wav2vec2 / parakeet (bias + GELU), BERT-type embedding and rerank models (bias + GELU + residual),
 VLM image encoders such as CLIP / SigLIP (bias + GELU), Qwen-type LLMs (QKV bias; SwiGLU exists).
-Caveat from llama.cpp [MEAS]: the fused FFN was not faster there (CPU and GPU share 25 W). The gain of a fusion is less
+Caveat from llama.cpp [MEAS]: the fused FFN was not faster there while attention ran on the CPU (CPU and GPU share 25 W); once attention is on the GPU it gives +3-8 % pp512 and always saves energy (-10.7 %; gen9-gpu-blas `docs/kernel-guide.md` section 1, commit c1b8586; kernel review backend-ops.md section 5.4). The gain of a fusion is less
 CPU work and fewer synchronisation points; bound it before building it:
 splits per pass x wait cost (170-390 us) + CPU op time.
 
@@ -47,7 +47,7 @@ bandwidth ceiling either way, so the GPU only adds overhead. Applies to every au
 decoder, TTS): batched work (encoder, prompt) to the GPU, one-token steps stay on the CPU.
 
 **d) The backend serves any ggml application unchanged.** whisper.cpp needed no change; the same holds for llama.cpp
-embeddings, `mtmd` image encoders and parakeet. A new attention shape now costs one Makefile target (the hex
+embeddings, `mtmd` image encoders and parakeet. A new attention shape touches four places (`asm/Makefile`, CMake `ATTN_TOKC`, `bins[]` in `lib/src/attn.c`, `lib/gen_kernels.py`; `docs/qwen35-status.md`, step K7); it first cost one Makefile target (the hex
 immediate fix in `asm/attn_gen.py` removed the power-of-two row assumption).
 
 **e) Robustness is an advantage of its own.** OpenVINO hung the GPU at i915's default 640 ms preemption timeout (the

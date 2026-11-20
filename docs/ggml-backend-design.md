@@ -364,7 +364,7 @@ perplexity -0.07 % / -0.46 % vs ggml-cpu (which quantizes activations to Q8_K).
 What was built: design D0 (section 3), weights packed once into a per-backend cache; F16 and every quantized type with
 `to_float` go through the accurate FP16 GEMM (quantized types dequantized to FP16 at first use, step Q1); an overflow
 flag in the epilogue recomputes a call in F32; a device buffer type `GEN9_Host` (host memory, standard layout) keeps the
-weights out of ggml-cpu's REPACK buffer, which GEN9 cannot read. Token generation stays on the CPU (batch < 32).
+weights out of ggml-cpu's REPACK buffer, which GEN9 cannot read. Token generation stays on the CPU (batch below `GEN9_MIN_BATCH`; the default is 8, measured crossover 5-8 tokens on Gen9; the original rule was batch < 32).
 
 What was learned:
 - Loading: common/ tools ignore `GGML_BACKEND_PATH` in a shared non-DL build; `-ot '^gen9_load_backends_only$=CPU'`

@@ -1,10 +1,10 @@
-// ggml backend "GEN9" on gen9blas kernels (docs/ggml-backend-design.md). Step 1: MUL_MAT with F32 and F16 weights.
+// ggml backend "GEN9" on gen9blas kernels (docs/ggml-backend-design.md). Originally step 1 (MUL_MAT with F32 and F16 weights); it now also takes quantized weights, FLASH_ATTN_EXT and elementwise ops.
 // One ACCEL device. Default buffer type = the CPU buffer type, as ggml-blas: weights stay in llama.cpp's own (mmap)
 // buffers and results stay in host memory (design D0). Weights (WEIGHTS-usage buffer, op NONE, not a view, not an
 // input / parameter) are packed once into GPU memory (gen9blas_pack_b) and kept in a per-backend cache; any other src0
 // goes through gen9blas_gemm per call. Nodes we decline run on the CPU in place.
 //
-// Build: see Makefile (shared, CPU-only llama.cpp build at commit 2cbe0ec; ../lib/libgen9blas.so).
+// Build: see ../CMakeLists.txt and README.md (shared, CPU-only llama.cpp build at commit 2cbe0ec; installed gen9blas).
 // Use:   GGML_BACKEND_PATH=$PWD/libggml-gen9.so llama-bench ...      GEN9_INFO=1 prints the routing counter at exit.
 
 #include "ggml-backend-impl.h"
@@ -47,7 +47,7 @@ static std::atomic<long> n_dequant{0}, n_dequant_f32{0}, n_dequant_gpu{0};
 static std::atomic<long> n_epi{0}, n_epi_gelu{0}, n_epi_res{0}, n_epi_res_alias{0}, n_epi_fallback{0};
 static std::atomic<long> n_normpack{0}, n_pa_used{0};
 static std::atomic<double> t_dequant_s{0}, t_deq_alloc_s{0}, t_deq_cpu_s{0}, t_deq_pack_s{0}, t_deq_gpu_s{0};
-// FLASH_ATTN_EXT (opt-in GEN9_ATTN=1, docs/attention-gpu.md section 11)
+// FLASH_ATTN_EXT (on by default, GEN9_ATTN=0 turns it off; docs/attention-gpu.md section 11)
 static std::atomic<long> n_fa_asked{0}, n_fa_off{0}, n_fa_decl_type{0}, n_fa_decl_param{0}, n_fa_decl_shape{0}, n_fa_decl_layout{0},
                          n_fa_decl_nq{0}, n_fa_decl_mask{0}, n_fa_decl_gpu{0};
 static std::atomic<long> n_fa_gpu{0}, n_fa_launch{0}, n_fa_rows{0}, n_fa_cpu_mask{0}, n_fa_cpu_rows{0}, n_fa_cpu_lib{0}, n_fa_cpu_err{0};
@@ -481,7 +481,7 @@ static void gen9_shape(const struct ggml_tensor * t, long ne[4], long nb[4]) {
 }
 
 // ---------------- FLASH_ATTN_EXT (docs/attention-gpu.md section 11) ----------------
-// Opt-in (GEN9_ATTN=1). supports_op accepts what the library's kernels take: F16 K/V, F32 Q/O in llama.cpp's layouts,
+// On by default (see attn_on below; GEN9_ATTN=0 turns it off). supports_op accepts what the library's kernels take: F16 K/V, F32 Q/O in llama.cpp's layouts,
 // no ALiBi / soft-capping / sinks, a (D, G, H_kv) with a built-in binary, n_q >= 32. The mask contents are only known at
 // compute time: the kernel masks by index (token t sees the first vis0 + dvis*t keys), so the mask must be exactly that
 // pattern (0 then -inf in every row; llama.cpp's single-sequence causal mask, or no mask); with kv_rows the listed rows
@@ -1386,7 +1386,10 @@ static void ew_begin(gen9_context * ctx, struct ggml_cgraph * cg) {
         if (b && b->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) bufs.insert(b);
     }
     // No call in this split waits for the GPU anyway: queued ops would cost a wait of their own at the end of the split
-    // (~0.2 ms), more than ggml-cpu needs for them at these sizes (whisper's decoder prompt was 6 % slower).
+    // (~0.2 ms), more than ggml-cpu needs for them at these sizes. (Review 2026-11-21: the original rationale, that this lone-split
+    // rule fixes whisper's 6 % slower decoder prompt, was falsified: the rule touched 6 splits and changed nothing; the
+    // prompt loss comes from more GPU submissions and a dearer execbuf per submission,
+    // results/whisper-ewops-decoder-ab-gp-2026-11-14.txt. The rule is kept for the waits it does avoid.)
     if (any && !waits && !getenv("GEN9_EW_LONE_GPU")) { ctx->ew_cpu = true; n_ew_cpu_splits++; return; }
     if ((!any && !ctx->nw) || ctx->ew_sync) { if (ctx->ew_sync) ctx->nw = false; return; }
     std::lock_guard<std::mutex> lk(gpu_mu);
