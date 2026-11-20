@@ -106,3 +106,13 @@ enkoder ~22 % (GEMM 1,1 s, FA d64 CPU 0,65 s), narzut serwera ~8 %. Generowanie 
 - 2026-11-19 08:00 K16 (e642fd2 backend, 345b741 blas): mm_q_small w backendzie dla 3–8 tokenów, sumy kontrolne zgodne;
   fuzja FFN/QKV omija małe partie; przepakowanie Q6_K w pasmach. Czasy K16b nieważne (odłączone zasilanie) — K16c.
   Pętla zatrzymana na prośbę Karola.
+
+## Uwaga przy scalaniu gałęzi `qwen35-gpu` biblioteki z `gen12` (2026-11-21)
+Od gen9-gpu-blas 3282b48 (gałąź `gen12`) każde budowanie CMake sprawdza wygenerowany kod kerneli z przypiętymi SHA-256
+(`lib/check_kernel_sha.py`, `lib/kernel_sha256.txt` dla tabel, `asm/attn_sha256.txt` dla binarek attention). Zmiany
+kerneli z `qwen35-gpu` (345b741: `mm_q_small`, przepakowanie Q6_K) zmienią `kernels.c`, więc po scaleniu budowanie
+zatrzyma się z „DIFFERENT kernels.c”. To zamierzone: po sprawdzeniu, że zmiana tabeli jest celowa (golden na GPU),
+`cmake --build <dir> --target gen9blas_kernel_sha_update` i commit `lib/kernel_sha256.txt` razem ze scaleniem;
+nowa binarka attention: `make -C asm attn-sha` i commit `asm/attn_sha256.txt` (to piąte miejsce do wpisu obok
+Makefile, CMake ATTN_TOKC, bins[], lib/gen_kernels.py). Obejście tylko awaryjne: `-DGEN9BLAS_CHECK_KERNEL_SHA=OFF`.
+Opis: gen9-gpu-blas `docs/build-knowhow.md` (wiersz „Generated kernel code”).
