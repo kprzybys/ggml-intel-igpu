@@ -21,3 +21,9 @@
 # GEN9 + GPU attention  5673 fragments/h  655.7 tok/s  CPU 2.84 cores  control cos 0.999997  GPU resets 0
 # Vulkan (repeat)       4796 fragments/h  542.1 tok/s  CPU 0.21 cores
 # -> GEN9 +18 % over Vulkan. Attention: 4368 runs, 217 GFLOPS incl. pinning/submit/wait. CPU use still high (open).
+#
+# CPU threads of llama-server (-t), GEN9 + GPU attention, 5 min each (control cos 0.999997 in all):
+# -t 4  5673 fragments/h  CPU 2.84 cores
+# -t 2  5412              CPU 1.02
+# -t 1  5065              CPU 0.33   (Vulkan: 4796, CPU 0.21)
+# The extra cores mostly wait for the GPU (ggml-cpu threads); for a shared 24 h server -t 1 or 2 is the better setting.
