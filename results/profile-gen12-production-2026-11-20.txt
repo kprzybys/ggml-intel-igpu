@@ -1,0 +1,29 @@
+# Where the time goes on the Tiger Lake UHD G4 test host in kp-docsearch's production settings, 2026-11-20 20:28-20:40.
+# Library gen9-gpu-blas gen12 4288ff3 (kernels = the deployed b-ocr build; KCL_PROFILE_KERNELS ring fix), backend 5bbe283.
+# Measurement only (nothing deployed). Each run 2 minutes (embeddings) or 12 pages (OCR).
+
+## Embeddings: Qwen3-Embedding-0.6B Q8_0, -t 1, GEN9BLAS_DP4A=1 GEN9_FA_MIN_NQ=1 GEN9_MIN_BATCH=1
+plain-ish run (KCL_PROFILE_KERNELS=1): 7055 fragments/h, 800.9 tok/s, CPU 0.28 cores, control 0.999651
+GPU kernel time 89.1 s of 130.6 s wall = 68 %:
+  q8_gemm 58.6  k_attn 15.9  q8_quant_f32 4.2  rms_norm 3.1  swiglu_pack 2.6  epilog 1.3  binop 1.1  k_kt 1.0  rope 0.8
+  q8_quant_a3 0.5 s
+GPU idle 41.5 s = 32 %.
+KCL_PHASES=1 (6988 fragments/h): 102414 GEM_WAITs (784 per second, ~500 per 512-token ubatch, ~18 per layer), each
+1.06 ms wall / 22 us CPU; per submission the host spends execbuf 69 us + userptr pinning 4.6 x 12.6 us + enqueue.
+Host CPU inside kcl over the run: execbuf 7.1 s, userptr 6.0 s, enqueue 0.8 s.
+-> the idle time is ~0.41 ms per wait: wake-up, the next submission's host work (kcl ~0.13 ms) and ggml-cpu work between
+   GPU nodes. FLASH_ATTN_EXT counter 23.9 s vs kernels 16.9 s: ~7 s of it is attention's own call overhead.
+GEN9_PROF=1: 6861 fragments/h (adds waits; branch lines not printed in this backend build).
+
+## OCR: PaddleOCR-VL Q8_0, 12 synthetic pages, -np 12 -t 2: 28.16 s/page (337.9 s)
+GPU kernel time ~255 s = 76 % of wall:
+  k_attn 168.4 s (50 % of the wall: vision encoder D 72 + text prefill, SIMD8 FP32, ~236 GFLOPS)
+  hgemm_kc_v 61.6  attn_dec_part 12.6  epilog_hf8x 3.9  pk_a3 2.1  cpy 1.6  layer_norm_pack 1.4  rope_multi 1.1 s ...
+FLASH_ATTN_EXT counter 170.8 s ~ kernels 168.8 s: attention here is kernel time, not call overhead.
+Decoding MUL_MATs mostly declined to ggml-cpu (306578 of 316482 asked; batch below GEN9_MIN_BATCH).
+
+## Reading
+- Embeddings: the largest remaining lever is the 32 % GPU idle time from ~500 waits per ubatch; fewer waits (queued
+  submissions across ops) and cached userptr pinning keep results bit-identical.
+- OCR: half of the wall time is the attention kernel itself; its FP32 SIMD8 loop runs at ~25 % of the FP32 peak, so a
+  faster attention kernel (FP16 or a better FP32 schedule) is the OCR lever; the call overhead is negligible there.
