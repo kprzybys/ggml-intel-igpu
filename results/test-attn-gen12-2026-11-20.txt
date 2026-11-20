@@ -1,0 +1,59 @@
+# test_attn (ggml-backend/test_attn.cpp: one FLASH_ATTN_EXT node, GEN9 backend vs ggml-cpu on the same inputs,
+# best of 3) on the Tiger Lake UHD G4 test host (i3-1115G4 2C/4T, 48 EU, on AC), 2026-11-20 ~10:15.
+# Library: gen9-gpu-blas branch gen12 61790c3 (attention = asm/attn.cl compiled by IGC with -DCLMASK as
+# attn_qwen3_tokc.bin in the Gen12 table), installed prefix libgen9blas.so.0.2.0 sha256 22bb851eb0c0c102...
+# Backend: this repo at 7056cd8 (ggml-gen9.cpp sha256 30736562b418..., test_attn.cpp 45903a56a215..., same files on
+# the host); separate build dir with -DGEN9_BUILD_TESTS=ON, libggml-gen9.so byte-identical to the one llama-server uses.
+# llama.cpp 2cbe0ec build-cpu. Env: GEN9_ATTN=1 GEN9_INFO=1. ggml-cpu reference with 4 threads.
+# Bound: NMSE 5e-4 (test-backend-ops FLASH_ATTN_EXT). Kernel log: no i915 hang/reset; backend "GPU error" 0 in all runs.
+
+## 1. Mask modes, Qwen3 shape D 128, H 16, H_kv 8, n_q 512, depth 0, kv_size 4096
+mode            NMSE      launches             GEN9 ms  ggml-cpu ms
+causal          4.5e-14   3                     3.92     8.99
+full            1.7e-13   3                     6.75    14.28
+rows            4.5e-14   3, 3 with kv_rows     3.94     9.14
+hole            4.4e-14   6                     4.56     9.14
+nonpad          4.5e-14   3                     3.93     9.05
+seqs            2.6e-14   12                    2.19     5.77
+seqsfull        7.6e-14   12                    2.90     7.82
+seqsrows        2.6e-14   12, 3 with kv_rows    2.08     5.84
+wrap            9.0e-14   6                     5.02    10.32
+perm            4.5e-14   3, 3 with kv_rows     4.19     9.09
+causal qrange20 2.2e-12   3                     3.96     9.02   (large logits)
+-> all OK, every node on the GPU (computed by ggml-cpu inside GEN9: 0, library declined: 0).
+   NMSE within 1e-15 of the HD 530 run (results/attn-qwen3-short-tc-2026-11-14.txt: causal 4.5e-14, wrap 8.9e-14).
+
+## 2. Length sweep (one sequence, depth 0); GFLOPS from the backend counter (incl. pinning/submit/wait)
+causal  n=  32  GEN9   0.35 ms ( 9 GFLOPS)  CPU   0.19 ms  GPU/CPU 0.5x   NMSE 1.3e-14
+causal  n=  64  GEN9   0.47 ms ( 28)        CPU   0.36 ms          0.8x   2.1e-14
+causal  n= 128  GEN9   0.72 ms ( 76)        CPU   0.97 ms          1.3x   2.6e-14
+causal  n= 256  GEN9   1.58 ms (165)        CPU   2.82 ms          1.8x   3.4e-14
+causal  n= 384  GEN9   2.60 ms (222)        CPU   5.79 ms          2.2x   4.0e-14
+causal  n= 512  GEN9   3.86 ms (273)        CPU   9.00 ms          2.3x   4.5e-14
+causal  n=1024  GEN9  12.51 ms (343)        CPU  32.43 ms          2.6x   6.1e-14
+causal  n=2048  GEN9  45.94 ms (378)        CPU 150.24 ms          3.3x   8.2e-14
+full    n=  32  GEN9   0.68 ms ( 80)        CPU   1.48 ms          2.2x   1.4e-13
+full    n=  64  GEN9   0.92 ms (120)        CPU   1.13 ms          1.2x   1.1e-13
+full    n= 128  GEN9   1.38 ms (174)        CPU   2.01 ms          1.5x   1.1e-13
+full    n= 256  GEN9   2.28 ms (228)        CPU   3.96 ms          1.7x   1.1e-13
+full    n= 384  GEN9   5.34 ms (295)        CPU  10.81 ms          2.0x   1.7e-13
+full    n= 512  GEN9   6.76 ms (311)        CPU  14.21 ms          2.1x   1.7e-13
+full    n=1024  GEN9  23.88 ms (357)        CPU  55.15 ms          2.3x   2.5e-13
+full    n=2048  GEN9  92.03 ms (373)        CPU 293.80 ms          3.2x   3.8e-13   (6 launches: split)
+
+## 3. Prefix already in the cache (causal, n_q 512)
+depth 1024  n_kv 1536  NMSE 2.8e-13  GEN9 15.69 ms (341 GFLOPS)  CPU  37.90 ms  2.4x
+depth 3000  n_kv 3584  NMSE 4.9e-13  GEN9 40.83 ms (334 GFLOPS)  CPU 116.76 ms  2.9x
+
+## 4. Shapes the Gen12 table has no binary for -> supports_op 0, node stays on ggml-cpu (expected)
+whisper encoder  D 64 H 20 H_kv 20 n_q 1500 (whisper, whispernan)  declined: shape/no binary
+Qwen2.5-7B       D 128 H 28 H_kv 4 n_q 512 causal                  declined: shape/no binary
+Qwen3 n_q 16                                                       declined: n_q<32
+
+## Reading
+- The Gen12 attention (one OpenCL C binary) passes every mask mode of the Gen9 suite with the same error as Gen9's
+  assembler kernels; the general-mask paths (several sequences, ring cache, gathered K/V rows) work unchanged.
+- Fixed cost per node ~0.3 ms (n 32): about half of HD 530's 0.6 ms. The GPU wins from n ~ 100 (causal); the n_q < 32
+  cut-off is too low here as well. Typical chunk (~430 tokens): ~2.2x the 4-thread CPU, long prompts 3.2-3.3x.
+- Peak 378 GFLOPS (FP16 work, 21 % of the measured 1811 FP16 FMA peak; HD 530 reached 290-300).
+- Only the Qwen3 shape has a Gen12 binary; whisper (D 64) and Qwen2.5-7B (G 7) fall back cleanly.
