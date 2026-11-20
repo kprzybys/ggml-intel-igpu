@@ -1,0 +1,24 @@
+# PaddleOCR-VL 1.6 (paddle-text-q8_0.gguf + paddle-mmproj-q8_0.gguf) through llama-server 2cbe0ec + GEN9 backend,
+# Tiger Lake UHD G4 test host (i3-1115G4 2C/4T) vs the UHD 620 machine (kp-docsearch's deployed Paddle files), 2026-11-20.
+# Pages: bench/synth_pages.py (24 synthetic Polish A4 pages at 150 DPI, 6 each: prose, tables, two columns, "scans"
+# rendered at 80 DPI grey), set text kept per page. Client: bench/ocr_pages.py (kp-docsearch's request, LoopGuard and
+# server flags: -np 12 -c 49152 -b 2048 -ub 512 -fa on -ngl 0 -mmdev GEN9 --temp 0; KCL_CTX_PRIORITY=-512
+# GEN9BLAS_MAX_LAUNCH_MS=30 GEN9_ATTN=1). Gen12 library: gen9-gpu-blas gen12 with the PaddleOCR-VL attention in the
+# Gen12 table (libgen9blas sha256 c715e9ae5324ea2d...), backend 5bbe283 (libggml-gen9.so 476dd6f6972cafab...).
+# similarity = difflib ratio, CER = character error rate, both on whitespace-normalized text.
+
+run                                       pages  s/page  status  vs UHD 620 run: identical / min sim.   CER vs set text mean / max
+UHD 620, deployed files, -t 1              24    37.29   24 ok   -                                       0.18 % / 0.75 %
+Gen12, no Paddle binaries, -t 1             6    75.90    6 ok   (identical to the next row on 6/6)      0.32 % / 0.85 % (6 pages)
+Gen12, Paddle binaries, -t 1               24    31.72   24 ok   23/24  0.9987                           0.19 % / 0.88 %
+  + GEN9BLAS_DP4A=1, -t 1                  24    30.16   24 ok   17/24  0.9970                           0.20 % / 0.88 %
+  + DP4a + GEN9_MIN_BATCH=1 FA_MIN_NQ=1    24    30.83   24 ok   15/24  0.9977                           0.21 % / 0.88 %
+  same, -t 2                               24    26.93   24 ok   15/24  0.9977                           0.21 % / 0.88 %
+Gen12, Paddle binaries, -t 2 (chosen)      24    27.61   24 ok   22/24  0.9988                           0.19 % / 0.75 %
+
+Counters (GEN9_INFO): without the Paddle binaries 1530 of 1710 FLASH_ATTN_EXT nodes declined ("shape/no binary": the
+vision encoder's D 72 attention on the CPU); with them 72 of 846 (6 pages). Kernel profile of the -t 1 run: hgemm_kc_v
+132.6 s, attention (FLASH_ATTN_EXT counter) 341 s incl. pinning/submit/wait, decode attention kernels 38 s of 761 s.
+(k_attn's own profile sum was garbage: the kcl timestamp ring wrapped; fixed in gen9-gpu-blas after this run.)
+Reading: the attention binaries are the step (75.9 -> 31.7 s/page); -t 2 then helps (-13 %; probably [not measured] the text model's ops that stay
+on ggml-cpu between GPU nodes); DP4a and lower thresholds change the text slightly for <= 2.5 % more speed.
