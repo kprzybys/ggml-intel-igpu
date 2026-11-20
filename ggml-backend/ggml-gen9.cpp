@@ -57,7 +57,10 @@ static std::atomic<long> n_fa_f16gather{0}, n_ew_setrows{0}, n_nw_splits{0}, n_n
 // GEN9_EW_VISION=0: CPY/CONT/DUP, UPSCALE and ROPE mode VISION stay on ggml-cpu (mtmd vision encoders, PaddleOCR-VL)
 static bool vision_ops_on(void) { static const bool v = [] { const char * e = getenv("GEN9_EW_VISION"); return !(e && !strcmp(e, "0")); }(); return v; }
 static bool mrope_on(void) { static const bool v = [] { const char * e = getenv("GEN9_EW_MROPE"); return e && !strcmp(e, "1"); }(); return v; }   // opt-in
-static bool mm_nowait_on(void) { static const bool v = [] { const char * e = getenv("GEN9_MM_NOWAIT"); return e && !strcmp(e, "1"); }(); return v; }   // FLASH_ATTN_EXT with F16 K/V gathered from another layout (fa_f16_gather_off)
+static bool mm_nowait_on(void) { static const bool v = [] { const char * e = getenv("GEN9_MM_NOWAIT"); return e && !strcmp(e, "1"); }(); return v; }
+// GEN9_MM_NOWAIT_M: largest M (tokens) of a no-wait split's products (default 16: decoding). Larger values queue prefill
+// splits too (experiment, 2026-11-20: GPU idle between waits on Gen12); an FP16 overflow still fails the graph.
+static int mm_nowait_m(void) { static const int v = [] { const char * e = getenv("GEN9_MM_NOWAIT_M"); const int m = e ? atoi(e) : 16; return m >= 1 ? m : 16; }(); return v; }   // FLASH_ATTN_EXT with F16 K/V gathered from another layout (fa_f16_gather_off)
 static std::atomic<long> n_fa_f32kv{0}, n_mm_forced_f32{0}, n_ew_im2col{0}, n_ew_cpy{0}, n_ew_cpy_cpu{0}, n_ew_upscale{0}, n_ew_vrope{0};   // FLASH_ATTN_EXT with F32 K/V converted to FP16 (NeMo)
 static std::atomic<long> n_fa_tail{0}, n_fa_cpu_tail{0};   // n_k not a multiple of 16: rounded up on the GPU / V tail not finite
 static std::atomic<long> n_fa_blk{0}, n_fa_blk_runs{0}, n_fa_blk_gather{0}, n_fa_cpu_blk{0};   // general masks (fa_mask_runs)
@@ -1475,7 +1478,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
         for (int j = 0; j < cgraph->n_nodes; j++) {
             const struct ggml_tensor * n = cgraph->nodes[j];
             if (n->op != GGML_OP_MUL_MAT || !(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
-            mm = true; small &= n->src[1]->ne[1] <= 16;
+            mm = true; small &= n->src[1]->ne[1] <= mm_nowait_m();
         }
         ctx->nw = mm && small;
     }

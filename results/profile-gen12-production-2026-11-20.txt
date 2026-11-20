@@ -27,3 +27,12 @@ Decoding MUL_MATs mostly declined to ggml-cpu (306578 of 316482 asked; batch bel
   submissions across ops) and cached userptr pinning keep results bit-identical.
 - OCR: half of the wall time is the attention kernel itself; its FP32 SIMD8 loop runs at ~25 % of the FP32 peak, so a
   faster attention kernel (FP16 or a better FP32 schedule) is the OCR lever; the call overhead is negligible there.
+
+## No-wait prefill test (20:48-20:55): GEN9_MM_NOWAIT=1 GEN9_MM_NOWAIT_M=4096 (new variable, default 16), A/B/A, 2 min each
+A1 6987 / B 7069 / A2 6957 fragments/h (+1 %); control vector identical in all three; 0 FP16 overflows.
+GEM_WAITs 102414 -> 77113, but their total wall time stays ~108 s (A 102414 x 1.063 ms, B 77113 x 1.393 ms) of ~131 s.
+Corrected reading of the 32 % "GPU idle": the host thread waits for the GPU ~109 s, so the GPU is busy ~83 % of the
+time; kernels account for 89 s, i.e. ~20 s (~15 %) is GPU-side time between kernels (CS stall + HDC flush barrier at
+every kernel boundary, kernel tails; ~370000 kernel launches in 2 minutes, ~54 us each) and ~22 s (~17 %) is host
+time (kcl execbuf 7.1 s + userptr 6.0 s + ggml-cpu work). Fewer waits alone do not help; fewer kernels (fusion) and a
+cheaper submission path would.
