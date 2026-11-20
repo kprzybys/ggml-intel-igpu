@@ -1,0 +1,27 @@
+# Qwen3-Embedding-0.6B Q8_0 on the Tiger Lake UHD G4 test host (llama-server -t 1 -c 8192 -np 4 -b 512 -ub 512 -fa on,
+# kp-docsearch settings, GEN9 backend + gen9-gpu-blas gen12 with GEN9BLAS_DP4A=1), 2026-11-20 14:49-15:15.
+# Question: does a text's vector depend on how llama-server batched it, and what goes to ggml-cpu at -t 1?
+# Tool: bench/embed_quality.py (--batch: texts per request), bench/embed_rate.py; GEN9_INFO counters.
+
+## What went to ggml-cpu before (GEN9_INFO, 2 minutes)
+MUL_MAT declined for ubatches below GEN9_MIN_BATCH (8 tokens): 6272 nodes (~32 ubatches; the counter's label says "batch<32")
+FLASH_ATTN_EXT declined for n_q < 32: 1260-1316 nodes (~45 ubatches); multi-stream ubatches (GEN9_ATTN_STREAMS off): 112
+
+## Same 100 corpus fragments, two request sizes; identical = bit-identical vectors
+setting                                         requests     identical  cosine min  mean
+default (MIN_BATCH 8, FA n_q >= 32)              32 vs 5      75/100     0.999633    0.999946
+GEN9_MIN_BATCH=1                                 32 vs 5      75/100     0.999633    0.999946
+GEN9_FA_MIN_NQ=1 (new, this commit)              32 vs 1      83/100     0.999689    0.999966
+GEN9_FA_MIN_NQ=1 GEN9_MIN_BATCH=1                32 vs 1      83/100     0.999689    0.999966
++ GEN9_ATTN_STREAMS=1 (Qwen3 stream binary)      32 vs 1      83/100     0.999689    0.999966
+The remaining 17 % differ at rounding level: with several sequences in the KV cache a sequence's keys sit in other
+16-key blocks, so the attention sums run in another order (no ggml-cpu involved any more).
+
+## Throughput (2 minutes, DP4a)
+FA n_q >= 32 (before)                     6672 fragments/h  770.7 tok/s  CPU 0.38 cores
+GEN9_FA_MIN_NQ=1 GEN9_MIN_BATCH=1         6995 fragments/h  794.0 tok/s  CPU 0.28 cores   (+5 %)
++ GEN9_ATTN_STREAMS=1                     6922 fragments/h  785.7 tok/s  CPU 0.29 cores   (noise)
+Control vector (FA_MIN_NQ=1): gen9 0.999651, cpu 0.999582 (the control text is short: its attention had run on the CPU).
+300 fragments vs the FP16 path: cosine min 0.999437, p1 0.999480, mean 0.999641, < 0.999: 0; queries min 0.999150;
+top-10 overlap all-new 0.980 (25/30 10/10, top-1 0.90), new queries on the old index 0.990, half re-embedded 0.993.
+test_attn with GEN9_FA_MIN_NQ=1: n_q 1, 8, 16, 31 causal, 16 at depth 500, 16 full: NMSE <= 2.3e-13, all on the GPU.

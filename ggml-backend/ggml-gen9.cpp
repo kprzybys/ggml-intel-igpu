@@ -104,7 +104,7 @@ static void gen9_report(void) {
             n_mm_asked.load(), n_mm_declined_shape.load(), n_mm_declined_type.load(), n_mm_declined_batch.load(),
             n_mm_declined_hint.load(), n_mm_declined_gpu.load());
     fprintf(stderr, "gen9: supports_op FLASH_ATTN_EXT asked %ld, declined: GEN9_ATTN off %ld, type %ld, ALiBi/softcap/sinks %ld, "
-            "shape/no binary %ld, layout %ld, n_q<32 %ld, mask/kv_rows shape %ld, no GPU %ld\n", n_fa_asked.load(), n_fa_off.load(),
+            "shape/no binary %ld, layout %ld, n_q<min %ld, mask/kv_rows shape %ld, no GPU %ld\n", n_fa_asked.load(), n_fa_off.load(),
             n_fa_decl_type.load(), n_fa_decl_param.load(), n_fa_decl_shape.load(), n_fa_decl_layout.load(), n_fa_decl_nq.load(),
             n_fa_decl_mask.load(), n_fa_decl_gpu.load());
     if (n_mm_forced_f32) fprintf(stderr, "gen9: MUL_MAT forced to F32 (GEN9_MM_F32=1) %ld\n", n_mm_forced_f32.load());
@@ -512,6 +512,13 @@ static int64_t fa_rows_behind(const struct ggml_tensor * t, size_t row) {
 // ~20 MB per layer for PaddleOCR-VL, a few ms against ~0.5 s of attention). GEN9_ATTN_F16GATHER=0 turns it off.
 static bool fa_f16_gather_off(void) { static const bool v = [] { const char * e = getenv("GEN9_ATTN_F16GATHER"); return e && !strcmp(e, "0"); }(); return v; }
 
+// Smallest query count (tokens per node) taken by FLASH_ATTN_EXT: GEN9_FA_MIN_NQ, default 32. Below it ggml-cpu computes the
+// node; with llama-server's ubatches this makes a sequence's vectors depend on how the server split it (a short last
+// ubatch goes to the CPU). GEN9_FA_MIN_NQ=1 keeps every node on the GPU (docs: gen9-gpu-blas docs/gen12lp.md section 13).
+static int fa_min_nq(void) {
+    static const int v = [] { const char * e = getenv("GEN9_FA_MIN_NQ"); const int n = e ? atoi(e) : 32; return n >= 1 ? n : 32; }();
+    return v;
+}
 static bool fa_f32kv_ok(const struct ggml_tensor * op) {
     static const bool off32 = [] { const char * e = getenv("GEN9_ATTN_F32KV"); return e && !strcmp(e, "0"); }();
     const struct ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2];
@@ -527,7 +534,7 @@ static bool fa_f32kv_ok(const struct ggml_tensor * op) {
     const size_t es = k->type == GGML_TYPE_F16 ? 2 : 4;
     if (q->nb[0] != 4 || q->nb[1] != (size_t) (H * D * 4) || q->nb[2] != (size_t) (D * 4) || k->nb[0] != es || v->nb[0] != es ||
         !ggml_is_contiguous(op) || op->ne[0] != D || op->ne[1] != H || op->ne[2] != nq || op->ne[3] != 1) { n_fa_decl_layout++; return false; }
-    if (nq < 32) { n_fa_decl_nq++; return false; }
+    if (nq < fa_min_nq()) { n_fa_decl_nq++; return false; }
     return true;
 }
 
@@ -607,7 +614,7 @@ static bool gen9_supports_fa(const struct ggml_tensor * op) {
     if (q->nb[0] != 4 || q->nb[1] != (size_t) (H * D * 4) || q->nb[2] != (size_t) (D * 4) || k->nb[0] != 2 || k->nb[1] != row ||
         k->nb[2] != (size_t) (D * 2) || v->nb[0] != 2 || v->nb[1] != row || v->nb[2] != (size_t) (D * 2) || !ggml_is_contiguous(op) ||
         op->ne[0] != D || op->ne[1] != H || op->ne[2] != nq || op->ne[3] != 1) { n_fa_decl_layout++; return false; }
-    if (nq < 32) { n_fa_decl_nq++; return false; }
+    if (nq < fa_min_nq()) { n_fa_decl_nq++; return false; }
     const int64_t ncols = rows ? rows->ne[0] : nk;
     if ((m && (m->type != GGML_TYPE_F16 || !ggml_is_contiguous(m) || m->ne[0] != ncols || m->ne[1] < nq || m->ne[2] != 1 || m->ne[3] != 1 || ncols % 16)) ||
         (rows && (!m || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || rows->ne[1] != 1 || ncols > nk))) {

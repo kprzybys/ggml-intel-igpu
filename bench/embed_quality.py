@@ -3,7 +3,7 @@
 kp-docsearch test corpus: per-fragment cosine and top-10 retrieval overlap.
 
   embed:   embed_quality.py embed --server llama-server --model Q.gguf --corpus corpus.json --backend libggml-gen9.so \
-               [--mode gen12|cpu] [--threads 1] [--limit N] --out vecs.npz
+               [--mode gen12|cpu] [--threads 1] [--limit N] [--batch 32] --out vecs.npz
            (GEN9* / KCL_* variables of the environment are passed to the server, e.g. GEN9BLAS_DP4A=1)
   compare: embed_quality.py compare ref.npz new.npz
 Queries use kp-docsearch's instruction format (kpds/embed.py: "Instruct: {TASK}\\nQuery:{q}"); documents are sent as
@@ -66,7 +66,7 @@ def cmd_embed(a):
                 time.sleep(0.5)
         docs = json.load(open(a.corpus))[:a.limit or None]
         t = time.monotonic()
-        D = embed(port, docs)
+        D = embed(port, docs, a.batch)
         Q = embed(port, [f"Instruct: {TASK}\nQuery:{q}" for q in QUERIES])
         np.savez(a.out, docs=D, queries=Q)
         print(f"{a.out}: {len(docs)} documents, {len(QUERIES)} queries, {time.monotonic() - t:.1f} s, "
@@ -112,7 +112,7 @@ def main():
     e.add_argument("--server", required=True); e.add_argument("--model", required=True)
     e.add_argument("--corpus", required=True); e.add_argument("--backend", default="")
     e.add_argument("--mode", default="gen12"); e.add_argument("--threads", type=int, default=1)
-    e.add_argument("--limit", type=int, default=0); e.add_argument("--out", required=True); e.add_argument("--log", default="/tmp/embed_quality_server.log")
+    e.add_argument("--limit", type=int, default=0); e.add_argument("--batch", type=int, default=32); e.add_argument("--out", required=True); e.add_argument("--log", default="/tmp/embed_quality_server.log")
     c = sub.add_parser("compare")
     c.add_argument("ref"); c.add_argument("new")
     a = ap.parse_args()
