@@ -1202,7 +1202,7 @@ static bool gen9_try_multi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
 // GEN9_EWOPS=0 turns them off (supports_op declines), GEN9_EW_SYNC=1 forces the wait after each op (diagnostics).
 static bool ew_off(void) { static const bool v = [] { const char * e = getenv("GEN9_EWOPS"); return e && !strcmp(e, "0"); }(); return v; }
 static bool ew_force_sync(void) { static const bool v = getenv("GEN9_EW_SYNC") != nullptr; return v; }
-static bool is_ew_op(enum ggml_op o) { return o == GGML_OP_RMS_NORM || o == GGML_OP_L2_NORM || o == GGML_OP_NORM || o == GGML_OP_ADD || o == GGML_OP_MUL || o == GGML_OP_ROPE || o == GGML_OP_UNARY || o == GGML_OP_IM2COL || o == GGML_OP_CONV_2D_DW || o == GGML_OP_CONCAT || o == GGML_OP_POOL_1D || o == GGML_OP_POOL_2D || o == GGML_OP_SET_ROWS ||
+static bool is_ew_op(enum ggml_op o) { return o == GGML_OP_RMS_NORM || o == GGML_OP_L2_NORM || o == GGML_OP_NORM || o == GGML_OP_ADD || o == GGML_OP_MUL || o == GGML_OP_ROPE || o == GGML_OP_UNARY || o == GGML_OP_IM2COL || o == GGML_OP_CONV_2D_DW || o == GGML_OP_CONCAT || o == GGML_OP_POOL_1D || o == GGML_OP_POOL_2D || o == GGML_OP_SET || o == GGML_OP_SET_ROWS ||
                                         o == GGML_OP_CPY || o == GGML_OP_CONT || o == GGML_OP_DUP || o == GGML_OP_UPSCALE; }
 
 static void ew_flush(gen9_context * ctx) {
@@ -1458,6 +1458,36 @@ static bool concat_rows_ok(const struct ggml_tensor * op) {
     return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
            ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && d >= 0 && d < 4 &&
            gen9blas_has(GEN9BLAS_FEAT_COPY_ROWS);
+}
+// SET in place (ggml_set_inplace: b written into a view of a; the runner's N-ary concat chains one per input, so each input is
+// copied once): F32, b contiguous, dims 1..3 collapsed into rows where the destination strides allow (gen9blas_copy_rows_f32)
+static std::atomic<long> n_ew_set{0};
+static bool set_ok(const struct ggml_tensor * op) {
+    const struct ggml_tensor * a = op->src[0], * b = op->src[1];
+    const int32_t * pp = (const int32_t *) op->op_params;   // nb1, nb2, nb3, offset, inplace
+    return a && b && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && pp[4] == 1 &&
+           ggml_is_contiguous(b) && pp[0] % 4 == 0 && pp[1] % 4 == 0 && pp[2] % 4 == 0 && pp[3] % 4 == 0 && b->ne[0] <= INT_MAX &&
+           gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_COPY_ROWS) && ggml_nelements(b) >= 4096;
+}
+static bool gen9_set(gen9_context * ctx, struct ggml_tensor * node) {
+    const struct ggml_tensor * b = node->src[1];
+    const int32_t * pp = (const int32_t *) node->op_params;
+    const size_t nb1 = (size_t) pp[0], nb2 = (size_t) pp[1], nb3 = (size_t) pp[2];
+    char * base = (char *) node->data + pp[3];
+    const float * src = (const float *) b->data;
+    const int64_t c = b->ne[0];
+    int rc = 0;
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    if (nb2 == (size_t) b->ne[1] * nb1 && nb3 == (size_t) b->ne[2] * nb2)
+        rc = gen9blas_copy_rows_f32(b->ne[1] * b->ne[2] * b->ne[3], (int) c, src, c, (float *) base, (int64_t) (nb1 / 4), ctx->ew_sync);
+    else
+        for (int64_t i3 = 0; i3 < b->ne[3] && !rc; i3++)
+            for (int64_t i2 = 0; i2 < b->ne[2] && !rc; i2++)
+                rc = gen9blas_copy_rows_f32(b->ne[1], (int) c, src + (i3 * b->ne[2] + i2) * b->ne[1] * c, c,
+                                            (float *) (base + i2 * nb2 + i3 * nb3), (int64_t) (nb1 / 4), ctx->ew_sync);
+    if (!ew_after(ctx, rc, "SET")) return false;
+    n_ew_set++;
+    return true;
 }
 static bool gen9_concat(gen9_context * ctx, struct ggml_tensor * node) {
     const int d = ggml_get_op_params_i32(node, 0);
@@ -1913,6 +1943,11 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                 if (!gen9_pool(ctx, node)) return GGML_STATUS_FAILED;
                 pk = PR_BINOP;
                 break;
+            case GGML_OP_SET:
+                if (ctx->ew_cpu) { cpu_node(ctx, cgraph, i); n_ew_cpu_nodes++; pk = PR_EWCPU; break; }
+                if (!gen9_set(ctx, node)) return GGML_STATUS_FAILED;
+                pk = PR_BINOP;
+                break;
             case GGML_OP_CONCAT:
                 if (ctx->ew_cpu) { cpu_node(ctx, cgraph, i); n_ew_cpu_nodes++; pk = PR_EWCPU; break; }
                 if (!gen9_concat(ctx, node)) return GGML_STATUS_FAILED;
@@ -2124,7 +2159,7 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
     bool ok = false;
     static const char * skip = getenv("GEN9_EW_SKIP");   // diagnostics: comma list of rms,add,mul,rope left to the CPU
     const char * nm = op->op == GGML_OP_RMS_NORM ? "rms" : op->op == GGML_OP_ADD ? "add" : op->op == GGML_OP_MUL ? "mul" :
-                      op->op == GGML_OP_NORM ? "lnorm" : op->op == GGML_OP_UNARY ? "gelu" : op->op == GGML_OP_IM2COL ? "im2col" : op->op == GGML_OP_CONV_2D_DW ? "dw" : op->op == GGML_OP_CONCAT ? "concat" : (op->op == GGML_OP_POOL_1D || op->op == GGML_OP_POOL_2D) ? "pool" :
+                      op->op == GGML_OP_NORM ? "lnorm" : op->op == GGML_OP_UNARY ? "gelu" : op->op == GGML_OP_IM2COL ? "im2col" : op->op == GGML_OP_CONV_2D_DW ? "dw" : op->op == GGML_OP_CONCAT ? "concat" : (op->op == GGML_OP_POOL_1D || op->op == GGML_OP_POOL_2D) ? "pool" : op->op == GGML_OP_SET ? "set" :
                       op->op == GGML_OP_SET_ROWS ? "setrows" : op->op == GGML_OP_UPSCALE ? "upscale" :
                       (op->op == GGML_OP_CPY || op->op == GGML_OP_CONT || op->op == GGML_OP_DUP) ? "cpy" : "rope";
     if (!ew_off() && !(skip && strstr(skip, nm))) switch (op->op) {
@@ -2164,6 +2199,9 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
         }
         case GGML_OP_POOL_1D: case GGML_OP_POOL_2D:
             ok = pool_ok(op);
+            break;
+        case GGML_OP_SET:
+            ok = set_ok(op);
             break;
         case GGML_OP_CONCAT: {
             const struct ggml_tensor * a = op->src[0], * b = op->src[1];
@@ -2291,7 +2329,7 @@ static bool gen9_dev_supports_op(ggml_backend_dev_t, const struct ggml_tensor * 
             return gen9_supports_gdn(op);
         case GGML_OP_RMS_NORM: case GGML_OP_ADD: case GGML_OP_MUL: case GGML_OP_ROPE: case GGML_OP_NORM: case GGML_OP_UNARY:
         case GGML_OP_IM2COL: case GGML_OP_SET_ROWS: case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_DUP: case GGML_OP_UPSCALE:
-        case GGML_OP_L2_NORM: case GGML_OP_CONV_2D_DW: case GGML_OP_CONCAT: case GGML_OP_POOL_1D: case GGML_OP_POOL_2D:
+        case GGML_OP_L2_NORM: case GGML_OP_CONV_2D_DW: case GGML_OP_CONCAT: case GGML_OP_POOL_1D: case GGML_OP_POOL_2D: case GGML_OP_SET:
             return gen9_supports_ew(op);
         case GGML_OP_GLU: {   // SWIGLU of two MUL_MAT results: computed inside a fused FFN block (gen9_try_ffn)
             n_glu_asked++;
