@@ -1418,6 +1418,9 @@ static bool gen9_cpy(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
 // CONCAT (F32 / F16, any strides): two gen9blas_cpy_any into the two parts of dst (PP-DocLayoutV3: 49 per page on ggml-cpu cut the
 // GEN9 graph into many splits)
 static std::atomic<long> n_ew_concat{0};
+// opt-in GEN9_CONCAT=1: gen9blas_cpy_any moves one element per work-item (~7 GB/s), so ggml-cpu's concat is faster
+// (PP-DocLayoutV3 on UHD 620: page -113..-150 ms with CONCAT back on the CPU; Fable diagnosis 2026-11-22)
+static bool concat_on(void) { static const bool v = getenv("GEN9_CONCAT") && atoi(getenv("GEN9_CONCAT")); return v; }
 static bool gen9_concat(gen9_context * ctx, struct ggml_tensor * node) {
     const int d = ggml_get_op_params_i32(node, 0);
     const int tt = node->type == GGML_TYPE_F16 ? GEN9BLAS_H : GEN9BLAS_S;
@@ -1831,7 +1834,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                 break;
             }
             case GGML_OP_UNARY:
-                if (ctx->ew_cpu) { cpu_node(ctx, cgraph, i); n_ew_cpu_nodes++; pk = PR_EWCPU; break; }
+                if (ctx->ew_cpu || ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) { cpu_node(ctx, cgraph, i); n_ew_cpu_nodes++; pk = PR_EWCPU; break; }
                 if (!gen9_gelu(ctx, node)) return GGML_STATUS_FAILED;
                 pk = PR_GELU;
                 break;
@@ -2110,7 +2113,7 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
             auto al = [](const struct ggml_tensor * t, size_t e) { return t->nb[0] % e == 0 && t->nb[1] % e == 0 && t->nb[2] % e == 0 && t->nb[3] % e == 0; };
             ok = b && d >= 0 && d < 4 && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && a->type == op->type && b->type == op->type &&
                  al(a, ggml_type_size(a->type)) && al(b, ggml_type_size(b->type)) && al(op, ggml_type_size(op->type)) &&
-                 gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_CPY) && ggml_nelements(op) >= 4096;
+                 gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_CPY) && ggml_nelements(op) >= 4096 && concat_on();
             break;
         }
         case GGML_OP_UPSCALE: {
@@ -2134,8 +2137,11 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
             break;
         }
         case GGML_OP_UNARY:
+            // SILU: only through the GEMM epilogue (gen9_try_epi / conv pack); one left alone runs on ggml-cpu inside GEN9 (cpu_node).
+            // Taking it keeps the conv + SiLU in the GEN9 split (PP-DocLayoutV3: 31 lone CPU splits per page before)
             ok = (ggml_get_unary_op(op) == GGML_UNARY_OP_GELU || ggml_get_unary_op(op) == GGML_UNARY_OP_GELU_ERF ||
-                  ggml_get_unary_op(op) == GGML_UNARY_OP_RELU) && f32_rows(op->src[0]) && f32_rows(op) &&
+                  ggml_get_unary_op(op) == GGML_UNARY_OP_RELU || (ggml_get_unary_op(op) == GGML_UNARY_OP_SILU && act_epi_on())) &&
+                 f32_rows(op->src[0]) && f32_rows(op) &&
                  ggml_are_same_shape(op->src[0], op) && ew_tokens(op) >= ew_min_rows();
             break;
         case GGML_OP_L2_NORM: {   // F32 rows (strided views allowed), gen9blas_l2_norm
