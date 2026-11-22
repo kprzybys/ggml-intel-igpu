@@ -912,6 +912,21 @@ static void gen9_flash_attn_f32kv(gen9_context * ctx, struct ggml_cgraph * cg, i
         }
         fa_on_cpu(ctx, cg, i); return;
     }
+    static const bool verify = getenv("GEN9_ATTN_VERIFY") != nullptr;   // diagnostics: GPU result vs ggml-cpu on the same node
+    if (verify) {
+        ew_flush(ctx);
+        const size_t n = ggml_nelements(dst);
+        std::vector<float> g((const float *) dst->data, (const float *) dst->data + n);
+        fa_on_cpu(ctx, cg, i);
+        const float * c = (const float *) dst->data;
+        double se = 0, sr = 0;
+        for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
+        const double nmse = sr > 0 ? se / sr : se;
+        if (nmse > fa_verify_max) fa_verify_max = nmse;
+        n_fa_verify++;
+        fprintf(stderr, "gen9: ATTN_VERIFY gathered D %d H %d HKV %d n_q %d n_k %d NMSE %.3e | q nb %zu/%zu/%zu k nb %zu/%zu/%zu v nb %zu/%zu/%zu\n",
+                D, H, HKV, nq, nv, nmse, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], v->nb[1], v->nb[2], v->nb[3]);
+    }
     n_fa_gpu++; if (k->type == GGML_TYPE_F16) n_fa_f16gather++; else n_fa_f32kv++; n_fa_launch += launches; fa_flop = fa_flop + 4.0 * H * D * (double) nv * nq;
     t_fa_gpu_s = t_fa_gpu_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
 }
@@ -1802,6 +1817,14 @@ static int ew_min_rows(void) {
     static const int v = [] { const char * e = getenv("GEN9_EW_MIN_ROWS"); return e && atoi(e) >= 1 ? atoi(e) : 0; }();
     return std::max(v, min_batch());
 }
+// Tokens of an elementwise op, for the GEN9_EW_MIN_ROWS threshold: rows of a 2-D tensor [n, tokens]; with dims 2 or 3 in
+// use, dim 1 is heads ([d_head, heads, tokens]: per-head norms), so rows / ne[1]. Counting rows let per-head norms of a
+// single decoded token through (Qwen3.5: 16-32 rows) -> ~25 GEN9 splits per token that ran on ggml-cpu anyway; OvisOCR3
+// generated 12.0 t/s with GEN9 vs 18.9 on the CPU alone (results/gdn-ovisocr3-kp-2026-11-22.txt).
+static int64_t ew_tokens(const struct ggml_tensor * op) {
+    const int64_t r = ggml_nrows(op);
+    return op->ne[2] > 1 || op->ne[3] > 1 ? r / std::max<int64_t>(op->ne[1], 1) : r;
+}
 static bool gen9_supports_ew(const struct ggml_tensor * op) {
     n_ew_asked++;
     auto f32_rows = [](const struct ggml_tensor * t) {
@@ -1816,12 +1839,12 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
     if (!ew_off() && !(skip && strstr(skip, nm))) switch (op->op) {
         case GGML_OP_RMS_NORM: {
             float eps; memcpy(&eps, op->op_params, sizeof eps);
-            ok = f32_rows(op->src[0]) && f32_rows(op) && ggml_are_same_shape(op->src[0], op) && eps >= 0.0f && ggml_nrows(op) >= ew_min_rows();
+            ok = f32_rows(op->src[0]) && f32_rows(op) && ggml_are_same_shape(op->src[0], op) && eps >= 0.0f && ew_tokens(op) >= ew_min_rows();
             break;
         }
         case GGML_OP_NORM: {
             float eps; memcpy(&eps, op->op_params, sizeof eps);
-            ok = f32_rows(op->src[0]) && f32_rows(op) && ggml_are_same_shape(op->src[0], op) && eps >= 0.0f && ggml_nrows(op) >= ew_min_rows();
+            ok = f32_rows(op->src[0]) && f32_rows(op) && ggml_are_same_shape(op->src[0], op) && eps >= 0.0f && ew_tokens(op) >= ew_min_rows();
             break;
         }
         case GGML_OP_IM2COL:
@@ -1842,7 +1865,7 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
             const struct ggml_tensor * as = a->view_src ? a->view_src : a;
             const bool rec = (as->op == GGML_OP_GATED_DELTA_NET || as->op == GGML_OP_CONCAT) && !gdn_off() && gen9blas_has(GEN9BLAS_FEAT_GDN);
             ok = vision_ops_on() && t_ok(a) && t_ok(op) && ggml_nelements(a) == ggml_nelements(op) && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_CPY) &&
-                 (rec || ggml_nrows(op) >= ew_min_rows());
+                 (rec || ew_tokens(op) >= ew_min_rows());
             break;
         }
         case GGML_OP_UPSCALE: {
@@ -1868,7 +1891,7 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
         case GGML_OP_UNARY:
             ok = (ggml_get_unary_op(op) == GGML_UNARY_OP_GELU || ggml_get_unary_op(op) == GGML_UNARY_OP_GELU_ERF ||
                   ggml_get_unary_op(op) == GGML_UNARY_OP_RELU) && f32_rows(op->src[0]) && f32_rows(op) &&
-                 ggml_are_same_shape(op->src[0], op) && ggml_nrows(op) >= ew_min_rows();
+                 ggml_are_same_shape(op->src[0], op) && ew_tokens(op) >= ew_min_rows();
             break;
         case GGML_OP_L2_NORM: {   // F32 rows (strided views allowed), gen9blas_l2_norm
             const struct ggml_tensor * x = op->src[0];
@@ -1876,14 +1899,14 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
                 return t->type == GGML_TYPE_F32 && t->nb[0] == 4 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0;
             };
             ok = !gdn_off() && rows(x) && rows(op) && ggml_are_same_shape(x, op) && fits_int(x->ne[0]) && fits_int(x->ne[1]) &&
-                 fits_int(x->ne[2] * x->ne[3]) && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_GDN) && ggml_nrows(op) >= ew_min_rows();
+                 fits_int(x->ne[2] * x->ne[3]) && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_GDN) && ew_tokens(op) >= ew_min_rows();
             break;
         }
         case GGML_OP_ADD: case GGML_OP_MUL: {
             const struct ggml_tensor * a = op->src[0], * b = op->src[1];
             ok = f32_rows(a) && f32_rows(b) && f32_rows(op) && ggml_are_same_shape(a, op) && (b->ne[0] == a->ne[0] || b->ne[0] == 1) &&
                  (ggml_nrows(b) == 1 || ggml_are_same_shape(a, b) ||
-                  (b->ne[0] == 1 && b->ne[1] == a->ne[1] && b->ne[2] == a->ne[2] && b->ne[3] == a->ne[3])) && ggml_nrows(op) >= ew_min_rows();
+                  (b->ne[0] == 1 && b->ne[1] == a->ne[1] && b->ne[2] == a->ne[2] && b->ne[3] == a->ne[3])) && ew_tokens(op) >= ew_min_rows();
             break;
         }
         case GGML_OP_ROPE: {

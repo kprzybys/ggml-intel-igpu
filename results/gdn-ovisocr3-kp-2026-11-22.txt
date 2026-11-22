@@ -42,3 +42,21 @@ Request: kp-docsearch (evaluate OvisOCR3 for scan OCR). Library: gen9-gpu-blas g
 6. What could make OvisOCR3 competitive (not done): attention binaries for ViT D64 H12 and text D256 GQA 4:1; fix the
    decode split overhead (also worth checking for other models); chunked GDN (WY form, GEMMs per 64-token chunk) if a
    larger Qwen3.5 makes GDN matter; Gen12 (dv15, 96 EU) not measured.
+
+7. Follow-up the same day (Karol: "do the attention"), kp, same page and settings:
+   a) attention binary attn_vit12_tokc (lib 782a3dc): test_attn 64 12 12 8464/8580 whisper NMSE 7e-13, 665 vs 1529 ms per
+      node. First e2e with it produced "GGGG...": GEN9_ATTN_VERIFY (added to the gathered-K/V path here) showed NaN; cause
+      in kcl, not in the kernel: the 64-entry userptr handle ring wrapped within one attention call at 39 launches
+      (GEN9BLAS_MAX_LAUNCH_MS=30), V then pointed at a Q slice. test_attn at 30 ms reproduced it (1256448 non-finite).
+      Fixed in kcl (1024 handles, no wrap within an operation). Any caller at 30 ms with > ~30 launches per call was hit.
+   b) decode splits: per-head tensors of one token are [d, heads, 1, 1] (8-16 "rows"), their MULs with norm weights in the
+      GEN9_Host buffer go to GEN9 (weights pass of the scheduler) and run on ggml-cpu in their own split. The threshold
+      now counts tokens when dims 2/3 are used (ew_tokens); the 1-token case cannot be told apart from a 2-D batch, so
+      for this server GEN9_EW_MIN_ROWS=32 (prefill rows are tokens >= 32). Text test (bench/gdn/text_test.py, 200 tokens):
+      CPU 26.6 t/s, GEN9 15.3, GEN9 + GEN9_EW_MIN_ROWS=32 22.8.
+   config                                   wall    prompt    generation
+   OvisOCR3 GEN9 (before)                   84.6 s  42.4 s    42.1 s (12.0 t/s)
+   OvisOCR3 GEN9 + vit12 + EW_MIN_ROWS=32   49.6 s  24.8 s    24.7 s (20.5 t/s)   text = before (0.9993 vs CPU)
+   PaddleOCR-VL GEN9 (this build)           37.6 s  23.3 s    14.2 s              text byte-identical to before
+   Left: text attention D 256 GQA 8/2 on the CPU, estimated ~125 GFLOP/page = ~1.5-2 s (new shape for attn_gen: Q + O
+   rows alone take 64 GRF at D 256, RQ 1 only); not done, asked Karol.
