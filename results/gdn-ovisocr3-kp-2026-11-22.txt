@@ -1,0 +1,44 @@
+GATED_DELTA_NET on Gen9 + OvisOCR3 (Qwen3.5-0.8B hybrid) vs PaddleOCR-VL 1.6 -- kp (UHD 620, i7, 16 GB), 2026-11-22
+Request: kp-docsearch (evaluate OvisOCR3 for scan OCR). Library: gen9-gpu-blas gen12 + lib/kernels/gdn.cl; backend: branch gdn.
+
+1. llama.cpp 2cbe0ec already has arch qwen35 and GGML_OP_GATED_DELTA_NET: no merge needed.
+
+2. Kernels (lib/kernels/gdn.cl, own program: inside hgemm.cl the same kernel spilled 64 B/lane):
+   gen9blas_gdn128: recurrent form, scalar gate, S = 128, subgroup of 16 per 4 value columns, state in registers.
+   gen9blas_l2_norm: strided rows. test-backend-ops (GEN9_GDN=1): GATED_DELTA_NET 11/11 (all S = 128 cases: head
+   broadcast, permuted, 2-3 sequences, K = 4 snapshots, T up to 2048), L2_NORM 11/11. Direct check vs float64 NumPy
+   (bench/gdn/gdn_bench.py, H 4 T 64): max |err| out 1.5e-8, state 1.1e-7.
+
+3. Speed, 32 heads x 512 tokens (test-backend-ops perf):
+   GPU v1 (per-token loads, 2 columns/subgroup)     17.9 ms
+   GPU v2 (q/k staged in SLM per 16 tokens)          24.1 ms
+   GPU v3 (fewer instructions, 4 columns)            24.2 ms
+   CPU ggml-cpu, 8 threads, machine idle             25.3 ms
+   (CPU 69 ms measured first was with kp-docsearch OCR running -- invalid; the model "GPU 3-4x" built on it was wrong)
+   v3 variants, 4 heads x 512 (3.6 ms): no subgroup reductions 2.0 ms, no per-token q/k loads 2.6 ms, no exp 3.6 ms.
+   The recurrent form on Gen9 is bound by the serial chain per token (reduction -> d -> update -> reduction).
+   Note: v1 vs v3 were measured at different times; v3 kept for register headroom (4 columns, no spill).
+
+4. Scheduler: without an extra rule GEN9 was never asked about GATED_DELTA_NET in llama-server (supports_op asked 0):
+   pass 2 expansion stops at the CPU-assigned copies of the recurrent state into the cache (1 row, below
+   GEN9_EW_MIN_ROWS), pass 3 needs the same buffer type (GEN9_Host != CPU). Rule added: CPY of a view of a GDN /
+   CONCAT result is taken whatever its size. With it, OvisOCR3 llama-bench pp512 -t 4: 247 -> 226 t/s (GDN 72 calls on
+   the GPU, the extra splits cost more than the kernel saves). => GATED_DELTA_NET / L2_NORM / that CPY rule are opt-in
+   (GEN9_GDN=1); default pp512 254 t/s (= baseline).
+
+5. End to end, one synthetic A4 page at 150 dpi (bench/gdn/make_page.py; no real documents), llama-server -np 1 -t 4
+   -ub 512 -fa on -ngl 0 (-mmdev GEN9), 2nd of two requests, KCL_CTX_PRIORITY=-512 GEN9BLAS_MAX_LAUNCH_MS=30:
+   config                 wall    prompt (image + text)     generation
+   OvisOCR3 Q8_0, GEN9    84.6 s  2251 tok 42.4 s           505 tok 42.1 s (12.0 t/s)
+   OvisOCR3, GEN9_GDN=0   90.8 s  45.4 s                    45.3 s (11.2 t/s)   (GDN was on the CPU in BOTH runs: drift)
+   OvisOCR3, CPU only     88.2 s  61.4 s                    26.7 s (18.9 t/s)
+   PaddleOCR-VL 1.6, GEN9 43.3 s  1273 tok 29.2 s           514 tok 14.1 s (36.5 t/s)
+   Where OvisOCR3 spends time on GEN9: ViT attention D 64 H 12 over ~8.5k patches and text attention D 256 GQA 8/2
+   declined (no attention binary) -> ggml-cpu; image part ~30 s of the 42 s prompt; generation slower with GEN9 than
+   on pure CPU (~25 splits/token of ops without MUL_MAT); vocabulary 248k (LM head ~270 MB Q8 per token).
+   Text: GEN9 vs CPU 1 character apart (similarity 0.9993). OvisOCR3 errors on this page ("прzetwarzania" with
+   Cyrillic, "zañoć", "środowową") are in the CPU reference too: model, not GPU. Paddle: 1 error ("założć").
+
+6. What could make OvisOCR3 competitive (not done): attention binaries for ViT D64 H12 and text D256 GQA 4:1; fix the
+   decode split overhead (also worth checking for other models); chunked GDN (WY form, GEMMs per 64-token chunk) if a
+   larger Qwen3.5 makes GDN matter; Gen12 (dv15, 96 EU) not measured.

@@ -62,15 +62,21 @@ static bool mm_nowait_on(void) { static const bool v = [] { const char * e = get
 // splits too (experiment, 2026-11-20: GPU idle between waits on Gen12); an FP16 overflow still fails the graph.
 static int mm_nowait_m(void) { static const int v = [] { const char * e = getenv("GEN9_MM_NOWAIT_M"); const int m = e ? atoi(e) : 16; return m >= 1 ? m : 16; }(); return v; }   // FLASH_ATTN_EXT with F16 K/V gathered from another layout (fa_f16_gather_off)
 static std::atomic<long> n_fa_f32kv{0}, n_mm_forced_f32{0}, n_ew_im2col{0}, n_ew_cpy{0}, n_ew_cpy_cpu{0}, n_ew_upscale{0}, n_ew_vrope{0};   // FLASH_ATTN_EXT with F32 K/V converted to FP16 (NeMo)
+// GATED_DELTA_NET (Qwen3.5 linear attention): on the GPU / asked / declined / library error -> ggml-cpu. Opt-in (GEN9_GDN=1):
+// on Gen9 the recurrent kernel is as fast as ggml-cpu with 8 threads (32 heads x 512 tokens: 24 vs 25 ms) and the extra
+// splits made OvisOCR3 pp512 9 % slower (247 -> 226 t/s, kp 2026-11-22, results/gdn-ovisocr3-kp-2026-11-22.txt)
+static std::atomic<long> n_gdn{0}, n_gdn_asked{0}, n_gdn_declined{0}, n_gdn_cpu{0}, n_ew_l2n{0};
+static bool gdn_off(void) { static const bool v = [] { const char * e = getenv("GEN9_GDN"); return !(e && !strcmp(e, "1")); }(); return v; }
 static std::atomic<long> n_fa_tail{0}, n_fa_cpu_tail{0};   // n_k not a multiple of 16: rounded up on the GPU / V tail not finite
 static std::atomic<long> n_fa_blk{0}, n_fa_blk_runs{0}, n_fa_blk_gather{0}, n_fa_cpu_blk{0};   // general masks (fa_mask_runs)
 static std::atomic<double> t_fa_gpu_s{0}, t_fa_mask_s{0}, t_fa_cpu_s{0}, fa_flop{0};
 // GEN9_PROF=1: wall time per graph_compute branch, with a wait after every elementwise op (as GEN9_EW_SYNC). GEMM and
 // attention shares are right; elementwise ops carry their own wait (~0.2 ms each), which a normal run hides, so their
 // share is overstated and the total is slower: compare PROF runs only with PROF runs (kcl's KCL_PHASES=1 for submit/wait).
-enum { PR_FFN, PR_QKV, PR_EPI, PR_MM, PR_GLU, PR_RMS, PR_BINOP, PR_ROPE, PR_NORM, PR_GELU, PR_FA, PR_EWCPU, PR_N };
+enum { PR_FFN, PR_QKV, PR_EPI, PR_MM, PR_GLU, PR_RMS, PR_BINOP, PR_ROPE, PR_NORM, PR_GELU, PR_FA, PR_EWCPU, PR_GDN, PR_N };
 static const char * pr_name[PR_N] = { "FFN fused", "Q/K/V group", "MUL_MAT+epilogue", "MUL_MAT", "GLU alone", "RMS_NORM(+MUL)",
-                                      "ADD/MUL", "ROPE", "NORM", "GELU", "FLASH_ATTN", "elementwise on ggml-cpu" };
+                                      "ADD/MUL", "ROPE", "NORM", "GELU", "FLASH_ATTN", "elementwise on ggml-cpu",
+                                      "GATED_DELTA_NET" };
 static std::atomic<double> pr_t[PR_N], pr_flop[PR_N], pr_graph_s{0};
 static std::atomic<long> pr_n[PR_N];
 static bool prof_on(void) { static const bool v = getenv("GEN9_PROF") && atoi(getenv("GEN9_PROF")) != 0; return v; }
@@ -124,6 +130,8 @@ static void gen9_report(void) {
     fprintf(stderr, "gen9: FLASH_ATTN_EXT general masks (several sequences, wrapped cache, kv_rows not identity): on the GPU %ld "
             "(%ld runs, %ld with K/V gathered), computed by ggml-cpu %ld\n", n_fa_blk.load(), n_fa_blk_runs.load(),
             n_fa_blk_gather.load(), n_fa_cpu_blk.load());
+    fprintf(stderr, "gen9: GATED_DELTA_NET on the GPU %ld (library error -> ggml-cpu %ld); supports_op asked %ld, declined %ld; L2_NORM on the GPU %ld\n",
+            n_gdn.load(), n_gdn_cpu.load(), n_gdn_asked.load(), n_gdn_declined.load(), n_ew_l2n.load());
     if (prof_on()) {
         double sum = 0; for (int k = 0; k < PR_N; k++) sum += pr_t[k].load();
         fprintf(stderr, "gen9: PROF graph_compute %.3f s, of it in the branches below %.3f s (rest: loop, no-op nodes)\n",
@@ -1137,7 +1145,7 @@ static bool gen9_try_multi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
 // GEN9_EWOPS=0 turns them off (supports_op declines), GEN9_EW_SYNC=1 forces the wait after each op (diagnostics).
 static bool ew_off(void) { static const bool v = [] { const char * e = getenv("GEN9_EWOPS"); return e && !strcmp(e, "0"); }(); return v; }
 static bool ew_force_sync(void) { static const bool v = getenv("GEN9_EW_SYNC") != nullptr; return v; }
-static bool is_ew_op(enum ggml_op o) { return o == GGML_OP_RMS_NORM || o == GGML_OP_NORM || o == GGML_OP_ADD || o == GGML_OP_MUL || o == GGML_OP_ROPE || o == GGML_OP_UNARY || o == GGML_OP_IM2COL || o == GGML_OP_SET_ROWS ||
+static bool is_ew_op(enum ggml_op o) { return o == GGML_OP_RMS_NORM || o == GGML_OP_L2_NORM || o == GGML_OP_NORM || o == GGML_OP_ADD || o == GGML_OP_MUL || o == GGML_OP_ROPE || o == GGML_OP_UNARY || o == GGML_OP_IM2COL || o == GGML_OP_SET_ROWS ||
                                         o == GGML_OP_CPY || o == GGML_OP_CONT || o == GGML_OP_DUP || o == GGML_OP_UPSCALE; }
 
 static void ew_flush(gen9_context * ctx) {
@@ -1377,7 +1385,7 @@ static void ew_begin(gen9_context * ctx, struct ggml_cgraph * cg) {
         if (!(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
         // stream attention may run as the queued decoding kernel: its O must live in a span like an elementwise result
         any |= is_ew_op(n->op) || (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[0]->ne[3] > 1);
-        waits |= n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_FLASH_ATTN_EXT;
+        waits |= n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_FLASH_ATTN_EXT || n->op == GGML_OP_GATED_DELTA_NET;
         // only nodes that write: a RESHAPE/VIEW/PERMUTE/TRANSPOSE/NONE node of a weight lives in the weights' buffer,
         // which NeMo-Speech.cpp maps read-only from the GGUF without marking it WEIGHTS -> a writable span on it made
         // every execbuffer fail with EFAULT ("Bad address")
@@ -1466,6 +1474,45 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     }
     n_epi++; n_mm_f16++; if (gelu) n_epi_gelu++; if (R) n_epi_res++;
     return used;
+}
+
+// GATED_DELTA_NET (gen9blas_gated_delta_net: recurrent, the state of each head in registers for the whole batch). It waits
+// for its result (one wait per linear-attention layer); a library error recomputes the node on ggml-cpu.
+// L2_NORM (q / k of the linear attention, strided views), queued like RMS_NORM
+static bool gen9_l2_norm(gen9_context * ctx, struct ggml_tensor * node) {
+    const struct ggml_tensor * x = node->src[0];
+    float eps; memcpy(&eps, node->op_params, sizeof eps);
+    const int64_t ne[3] = { x->ne[1], x->ne[2], x->ne[3] };
+    const int64_t xs[3] = { (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[2] / 4), (int64_t) (x->nb[3] / 4) };
+    const int64_t ys[3] = { (int64_t) (node->nb[1] / 4), (int64_t) (node->nb[2] / 4), (int64_t) (node->nb[3] / 4) };
+    int rc;
+    { std::lock_guard<std::mutex> lk(gpu_mu);
+      rc = gen9blas_l2_norm((int) x->ne[0], ne, (const float *) x->data, xs, (float *) node->data, ys, eps, ctx->ew_sync); }
+    if (!ew_after(ctx, rc, "L2_NORM")) return false;
+    n_ew_l2n++;
+    return true;
+}
+
+static void gen9_gdn(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
+    struct ggml_tensor * node = cg->nodes[i];
+    const struct ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * g = node->src[3], * beta = node->src[4],
+                             * st = node->src[5];
+    const int64_t qs[3] = { (int64_t) (q->nb[1] / 4), (int64_t) (q->nb[2] / 4), (int64_t) (q->nb[3] / 4) };
+    const int64_t ks[3] = { (int64_t) (k->nb[1] / 4), (int64_t) (k->nb[2] / 4), (int64_t) (k->nb[3] / 4) };
+    const int64_t vs[3] = { (int64_t) (v->nb[1] / 4), (int64_t) (v->nb[2] / 4), (int64_t) (v->nb[3] / 4) };
+    ew_flush(ctx);
+    int rc;
+    { std::lock_guard<std::mutex> lk(gpu_mu);
+      rc = gen9blas_gated_delta_net((int) v->ne[0], (int) v->ne[1], (int) v->ne[2], (int) v->ne[3], ggml_get_op_params_i32(node, 0),
+                                    (const float *) q->data, qs, (int) q->ne[1], (int) q->ne[3], (const float *) k->data, ks,
+                                    (int) k->ne[1], (int) k->ne[3], (const float *) v->data, vs, (const float *) g->data,
+                                    (const float *) beta->data, (const float *) st->data, (int64_t) (st->nb[3] / 4),
+                                    (float *) node->data, 1); }
+    if (rc) {
+        fprintf(stderr, "gen9: GATED_DELTA_NET failed (%s), computing it on ggml-cpu\n", gen9blas_error());
+        cpu_node(ctx, cg, i); n_gdn_cpu++; return;
+    }
+    n_gdn++;
 }
 
 static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -1579,6 +1626,15 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
             case GGML_OP_FLASH_ATTN_EXT:
                 gen9_flash_attn(ctx, cgraph, i);
                 pk = PR_FA;
+                break;
+            case GGML_OP_L2_NORM:
+                if (ctx->ew_cpu) { cpu_node(ctx, cgraph, i); n_ew_cpu_nodes++; pk = PR_EWCPU; break; }
+                if (!gen9_l2_norm(ctx, node)) return GGML_STATUS_FAILED;
+                pk = PR_RMS;
+                break;
+            case GGML_OP_GATED_DELTA_NET:
+                gen9_gdn(ctx, cgraph, i);
+                pk = PR_GDN;
                 break;
             default:
                 GGML_ABORT("gen9: unsupported op %s reached graph_compute", ggml_op_desc(node));
@@ -1779,8 +1835,14 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
                 for (int k = 0; k < 4; k++) if (!fits_int(t->ne[k]) || t->nb[k] % es) return false;
                 return fits_int(t->ne[0] * t->ne[1]) && fits_int(t->ne[2] * t->ne[3]);
             };
+            // copies of the recurrent state into llama.cpp's cache (a view of the GATED_DELTA_NET result, or of the conv-state
+            // CONCAT): taken whatever their size. They sit in CPU-assigned cache buffers between the layer's MUL_MATs and
+            // GATED_DELTA_NET; declined, they cut the scheduler's GEN9 expansion and GATED_DELTA_NET is never offered
+            // (ggml-backend.cpp pass 2 stops at CPU nodes; pass 3 needs the same buffer type)
+            const struct ggml_tensor * as = a->view_src ? a->view_src : a;
+            const bool rec = (as->op == GGML_OP_GATED_DELTA_NET || as->op == GGML_OP_CONCAT) && !gdn_off() && gen9blas_has(GEN9BLAS_FEAT_GDN);
             ok = vision_ops_on() && t_ok(a) && t_ok(op) && ggml_nelements(a) == ggml_nelements(op) && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_CPY) &&
-                 ggml_nrows(op) >= ew_min_rows();
+                 (rec || ggml_nrows(op) >= ew_min_rows());
             break;
         }
         case GGML_OP_UPSCALE: {
@@ -1808,6 +1870,15 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
                   ggml_get_unary_op(op) == GGML_UNARY_OP_RELU) && f32_rows(op->src[0]) && f32_rows(op) &&
                  ggml_are_same_shape(op->src[0], op) && ggml_nrows(op) >= ew_min_rows();
             break;
+        case GGML_OP_L2_NORM: {   // F32 rows (strided views allowed), gen9blas_l2_norm
+            const struct ggml_tensor * x = op->src[0];
+            auto rows = [](const struct ggml_tensor * t) {
+                return t->type == GGML_TYPE_F32 && t->nb[0] == 4 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0;
+            };
+            ok = !gdn_off() && rows(x) && rows(op) && ggml_are_same_shape(x, op) && fits_int(x->ne[0]) && fits_int(x->ne[1]) &&
+                 fits_int(x->ne[2] * x->ne[3]) && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_GDN) && ggml_nrows(op) >= ew_min_rows();
+            break;
+        }
         case GGML_OP_ADD: case GGML_OP_MUL: {
             const struct ggml_tensor * a = op->src[0], * b = op->src[1];
             ok = f32_rows(a) && f32_rows(b) && f32_rows(op) && ggml_are_same_shape(a, op) && (b->ne[0] == a->ne[0] || b->ne[0] == 1) &&
@@ -1858,6 +1929,24 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
     return ok;
 }
 
+// what gen9blas_gated_delta_net takes: F32, head size 128, scalar gate, q / k rows contiguous with the same broadcast
+static bool gen9_supports_gdn(const struct ggml_tensor * op) {
+    n_gdn_asked++;
+    const struct ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2], * g = op->src[3], * beta = op->src[4],
+                             * st = op->src[5];
+    auto rows = [](const struct ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->nb[0] == 4 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0;
+    };
+    auto f32c = [](const struct ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+    const bool ok = !gdn_off() && rows(q) && rows(k) && rows(v) && f32c(g) && f32c(beta) && f32c(st) && f32c(op) &&
+                    v->ne[0] == 128 && q->ne[0] == 128 && k->ne[0] == 128 && g->ne[0] == 1 && beta->ne[0] == 1 &&
+                    q->ne[1] == k->ne[1] && q->ne[3] == k->ne[3] && q->ne[2] == v->ne[2] && k->ne[2] == v->ne[2] &&
+                    v->ne[1] % q->ne[1] == 0 && v->ne[3] % q->ne[3] == 0 && ggml_get_op_params_i32(op, 0) >= 1 &&
+                    fits_int(v->ne[1] * v->ne[2] * v->ne[3]) && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_GDN);
+    if (!ok) n_gdn_declined++;
+    return ok;
+}
+
 static bool gen9_dev_supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) {
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
@@ -1866,8 +1955,11 @@ static bool gen9_dev_supports_op(ggml_backend_dev_t, const struct ggml_tensor * 
             return gen9_supports_mul_mat(op);
         case GGML_OP_FLASH_ATTN_EXT:
             return gen9_supports_fa(op);
+        case GGML_OP_GATED_DELTA_NET:
+            return gen9_supports_gdn(op);
         case GGML_OP_RMS_NORM: case GGML_OP_ADD: case GGML_OP_MUL: case GGML_OP_ROPE: case GGML_OP_NORM: case GGML_OP_UNARY:
         case GGML_OP_IM2COL: case GGML_OP_SET_ROWS: case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_DUP: case GGML_OP_UPSCALE:
+        case GGML_OP_L2_NORM:
             return gen9_supports_ew(op);
         case GGML_OP_GLU: {   // SWIGLU of two MUL_MAT results: computed inside a fused FFN block (gen9_try_ffn)
             n_glu_asked++;
