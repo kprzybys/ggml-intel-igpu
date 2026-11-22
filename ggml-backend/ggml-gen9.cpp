@@ -1296,8 +1296,12 @@ static bool gen9_gelu(gen9_context * ctx, struct ggml_tensor * node) {
 static bool gen9_binop(gen9_context * ctx, struct ggml_tensor * node) {
     const struct ggml_tensor * a = node->src[0], * b = node->src[1];
     const int K = (int) a->ne[0], M = (int) ggml_nrows(a);
-    const bool col = b->ne[0] == 1 && K > 1;   // one value per row (conv bias [1, rows])
-    const int ldb = col ? 1 : ggml_nrows(b) == 1 ? 0 : K, bs0 = col ? 0 : 1;
+    // b: one row (ldb 0), M rows (ldb K), one value per row (conv bias [1, rows]: ldb 1, bs0 0) or a single value (scalar
+    // [1]: ldb 0, bs0 0). The scalar used to take the per-row branch and read b[r] past its end (PP-DocLayoutV3: Where's
+    // 0 became a neighbouring 1e8 constant, 2026-11-22)
+    const bool one = b->ne[0] == 1 && ggml_nrows(b) == 1 && K > 1;
+    const bool col = b->ne[0] == 1 && K > 1 && !one;
+    const int ldb = col ? 1 : ggml_nrows(b) == 1 ? 0 : K, bs0 = col || one ? 0 : 1;
     const int op = node->op == GGML_OP_MUL;
     int rc;
     { std::lock_guard<std::mutex> lk(gpu_mu);
