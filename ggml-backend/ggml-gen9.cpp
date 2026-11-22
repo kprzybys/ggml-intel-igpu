@@ -1764,6 +1764,16 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
         std::lock_guard<std::mutex> lk(gpu_mu);
         packed_t p = get_packed(ctx, &wtm);
         if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
+        // opt-in GEN9_CONV_DIRECT=1: bit-identical, but on UHD 620 not faster (each 16-column panel reloads and converts A:
+        // 279 ms of conv GEMM vs im2col_nhwc_pack + hgemm_kc_v; PP-DocLayoutV3 page 0.94-0.97 vs 0.91-0.94 s on gp)
+        static const bool direct = getenv("GEN9_CONV_DIRECT") && atoi(getenv("GEN9_CONV_DIRECT"));
+        if (direct && gen9blas_has(GEN9BLAS_FEAT_CONV_DIRECT)) {   // implicit im2col inside the GEMM kernel: no packed-A buffer
+            rc = gen9blas_conv_nhwc_f16w_ex(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
+                                            (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
+                                            pp[4], pp[5], p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)), bias, gelu, &nonfinite);
+            if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+            goto conv_done;
+        }
         const size_t need = (size_t) (M + 15) / 16 * 16 * (size_t) ((K + 63) / 64 * 64) * 2 + 4096;
         if (need > ctx->pa_conv_bytes) { gen9blas_flush(); ctx->pa_conv_bytes = need; }   // the buffer may be reallocated: nothing in flight
         const int s = ctx->pa_conv_next++ & 1;
@@ -1776,6 +1786,7 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
                                                &nonfinite);
         if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
     }
+conv_done:
     if (rc) { fprintf(stderr, "gen9: conv pack failed: %s\n", gen9blas_error()); return 0; }
     if (nonfinite) { n_conv_pack_fallback++; return 0; }   // FP16 overflow: the caller redoes it unfused (im2col materialized)
     n_conv_pack++; n_epi++; n_mm_f16++; if (gelu) n_epi_act++;
