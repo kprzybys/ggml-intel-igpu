@@ -395,6 +395,15 @@ static bool gen9_mul_mat_batched(struct ggml_tensor * dst) {
     const struct ggml_tensor * w = dst->src[0], * x = dst->src[1];
     const int K = (int) w->ne[0], N = (int) w->ne[1], M = (int) x->ne[1], rep = (int) (x->ne[2] / w->ne[2]);
     std::lock_guard<std::mutex> lk(gpu_mu);
+    // one batched SGEMM (one wait) when the batch strides are uniform: w per batch, or broadcast (stride 0)
+    if (rep == 1 || w->ne[2] == 1) {
+        const int64_t sb = w->ne[2] == 1 ? 0 : (int64_t) (w->nb[2] / 4);
+        if (gen9blas_gemm_batched(GEN9BLAS_S, 0, 1, M, N, K, 1.0, x->data, (int) (x->nb[1] / 4), (int64_t) (x->nb[2] / 4), w->data,
+                                  (int) (w->nb[1] / 4), sb, 0.0, dst->data, (int) (dst->nb[1] / 4), (int64_t) (dst->nb[2] / 4),
+                                  (int) x->ne[2])) { fprintf(stderr, "gen9: batched gemm failed: %s\n", gen9blas_error()); return false; }
+        n_mm_batched++;
+        return true;
+    }
     for (int64_t b = 0; b < x->ne[2]; b++) {
         const char * xb = (const char *) x->data + b * x->nb[2], * wb = (const char *) w->data + (b / rep) * w->nb[2];
         char * db = (char *) dst->data + b * dst->nb[2];
