@@ -67,7 +67,7 @@ static std::atomic<long> n_fa_f32kv{0}, n_mm_forced_f32{0}, n_ew_im2col{0}, n_ew
 // on Gen9 the recurrent kernel is as fast as ggml-cpu with 8 threads (32 heads x 512 tokens: 24 vs 25 ms) and the extra
 // splits made OvisOCR3 pp512 9 % slower (247 -> 226 t/s, kp 2026-11-22, results/gdn-ovisocr3-kp-2026-11-22.txt)
 static std::atomic<long> n_gdn{0}, n_gdn_asked{0}, n_gdn_declined{0}, n_gdn_cpu{0}, n_ew_l2n{0};
-static std::atomic<long> n_conv_pack{0}, n_conv_pack_fallback{0}, n_conv_deferred{0};   // conv via gen9blas_im2col_nhwc_pack
+static std::atomic<long> n_conv_pack{0}, n_conv_pack_fallback{0}, n_conv_deferred{0}, n_conv_ts{0};   // conv via gen9blas_im2col_nhwc_pack
 static std::atomic<long> n_epi_act{0};   // MUL_MAT + bias + ReLU / SiLU in the epilogue
 static bool gdn_off(void) { static const bool v = [] { const char * e = getenv("GEN9_GDN"); return !(e && !strcmp(e, "1")); }(); return v; }
 static std::atomic<long> n_fa_tail{0}, n_fa_cpu_tail{0};   // n_k not a multiple of 16: rounded up on the GPU / V tail not finite
@@ -136,8 +136,8 @@ static void gen9_report(void) {
             "(%ld runs, %ld with K/V gathered), computed by ggml-cpu %ld\n", n_fa_blk.load(), n_fa_blk_runs.load(),
             n_fa_blk_gather.load(), n_fa_cpu_blk.load());
     fprintf(stderr, "gen9: MUL_MAT + bias + ReLU/SiLU in the epilogue %ld\n", n_epi_act.load());
-    fprintf(stderr, "gen9: conv as im2col packed straight into the GEMM input %ld of %ld deferred IM2COL (FP16 overflow -> unfused %ld)\n",
-            n_conv_pack.load(), n_conv_deferred.load(), n_conv_pack_fallback.load());
+    fprintf(stderr, "gen9: conv as im2col packed straight into the GEMM input %ld of %ld deferred IM2COL (FP16 overflow -> unfused %ld; tap-shift %ld)\n",
+            n_conv_pack.load(), n_conv_deferred.load(), n_conv_pack_fallback.load(), n_conv_ts.load());
     fprintf(stderr, "gen9: GATED_DELTA_NET on the GPU %ld (library error -> ggml-cpu %ld); supports_op asked %ld, declined %ld; L2_NORM on the GPU %ld\n",
             n_gdn.load(), n_gdn_cpu.load(), n_gdn_asked.load(), n_gdn_declined.load(), n_ew_l2n.load());
     if (prof_on()) {
@@ -1849,14 +1849,32 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
             if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
             goto conv_done;
         }
-        const size_t need = (size_t) (M + 15) / 16 * 16 * (size_t) ((K + 63) / 64 * 64) * 2 + 4096;
+        // tap-shift packed A (gen9blas_conv_ts_pack: KW column-shifted copies instead of the KH * KW-fold im2col, bit-identical) for
+        // stride-1 convs whose GEMM rows grow by at most GEN9_CONV_TS_WASTE (default 1.2; output columns rounded up to 16 and
+        // KH - 1 extra rows per 16-column strip); GEN9_CONV_TS=0 turns it off
+        static const bool ts_on = !(getenv("GEN9_CONV_TS") && !atoi(getenv("GEN9_CONV_TS")));
+        static const double ts_waste = getenv("GEN9_CONV_TS_WASTE") ? atof(getenv("GEN9_CONV_TS_WASTE")) : 1.2;
+        const int ts_S = (OW + 15) / 16, ts_R2 = OH + KH - 1;
+        const bool ts = ts_on && !opa && gelu != 1 && pp[0] == 1 && pp[1] == 1 && pp[4] == 1 && pp[5] == 1 && KH > 1 &&
+                        gen9blas_has(GEN9BLAS_FEAT_CONV_TAPSHIFT) && (KW * C) % 16 == 0 && (K % 32) == 0 &&
+                        (double) ts_S * 16 * ts_R2 <= ts_waste * OH * OW;
+        size_t need = (size_t) (M + 15) / 16 * 16 * (size_t) ((K + 63) / 64 * 64) * 2 + 4096;
+        if (ts) {
+            const size_t nt = (size_t) N * ts_S * ts_R2, rows = KH * ((nt + KH - 1) / KH) + KH - 1;
+            need = std::max(need, rows * (size_t) (KW * C) * 16 * 2 + 4096);
+        }
         if (need > ctx->pa_conv_bytes) { gen9blas_flush(); ctx->pa_conv_bytes = need; }   // the buffer may be reallocated: nothing in flight
         const int s = ctx->pa_conv_next++ & 1;
         if (!ctx->pa_conv[s]) ctx->pa_conv[s] = gen9blas_packed_a_create();
         gen9blas_packed_a * pa = ctx->pa_conv[s];
-        rc = gen9blas_im2col_nhwc_pack(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
-                                       (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
-                                       pp[4], pp[5], pa, 0);
+        rc = ts ? gen9blas_conv_ts_pack(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
+                                        (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[2], pp[3], pa, 0)
+                : GEN9BLAS_DECLINED;
+        if (rc == 0) n_conv_ts++;
+        if (rc == GEN9BLAS_DECLINED)
+            rc = gen9blas_im2col_nhwc_pack(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
+                                           (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
+                                           pp[4], pp[5], pa, 0);
         if (!rc) rc = gen9blas_gemm_pa_f16w_ex(pa, p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)), bias, gelu, nullptr, 0,
                                                &nonfinite);
         if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
