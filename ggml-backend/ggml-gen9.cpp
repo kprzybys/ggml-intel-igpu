@@ -1490,7 +1490,9 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     struct ggml_tensor * mm = cg->nodes[i];
     const struct ggml_tensor * w = mm->src[0], * x = mm->src[1];
     // F16 or a quantized weight with to_float (Q8_0 model): both are packed as FP16 (HS), the epilogue is the same
-    if (!ffn_weight_type(w->type) || x->type != GGML_TYPE_F32 || !is_weight(w) || !rows_f32(mm) || !rows_f32(x)) return 0;
+    // FP16 activations (an F16 im2col: PP-DocLayoutV3 convs) through gen9blas_gemm_pb_f16w_h_ex
+    const bool xh = x->type == GGML_TYPE_F16 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == 2;
+    if (!ffn_weight_type(w->type) || !(xh || x->type == GGML_TYPE_F32) || !is_weight(w) || !rows_f32(mm) || !(xh || rows_f32(x))) return 0;
     if (i + 1 >= cg->n_nodes || !ggml_node_has_n_uses(cg, i, 1)) return 0;
     struct ggml_tensor * add = cg->nodes[i + 1];
     if (add->op != GGML_OP_ADD || add->src[0] != mm || !ggml_are_same_shape(add, mm) || !rows_f32(add)) return 0;
@@ -1520,8 +1522,11 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
         std::lock_guard<std::mutex> lk(gpu_mu);
         packed_t p = get_packed(ctx, w);
         if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
-        auto pit = ctx->pa_map.find(x);
-        if (pit != ctx->pa_map.end() && pit->second.data == x->data) {
+        auto pit = xh ? ctx->pa_map.end() : ctx->pa_map.find(x);
+        if (xh)
+            rc = gen9blas_gemm_pb_f16w_h_ex(M, (const uint16_t *) x->data, (int) (x->nb[1] / 2), p.P, (float *) out->data,
+                                            (int) (out->nb[1] / sizeof(float)), (const float *) bias->data, gelu, R, ldr, &nonfinite);
+        else if (pit != ctx->pa_map.end() && pit->second.data == x->data) {
             n_pa_used++;
             rc = gen9blas_gemm_pa_f16w_ex(pit->second.pa, p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)),
                                           (const float *) bias->data, gelu, R, ldr, &nonfinite);
