@@ -35,7 +35,7 @@
 
 static std::atomic<long> n_graphs{0}, n_noop{0}, n_mm_cached{0}, n_mm_packed{0}, n_mm_percall{0}, n_mm_f16{0}, n_mm_f16_fallback{0},
                          n_ffn_fused{0}, n_ffn_fallback{0}, n_glu_alone{0}, n_glu_asked{0}, n_glu_declined{0};
-static std::atomic<long> n_mm_batched{0};
+static std::atomic<long> n_mm_batched{0}, n_epi_pack{0};
 static std::atomic<long> n_mm_asked{0}, n_mm_declined_shape{0}, n_mm_declined_type{0}, n_mm_declined_batch{0},
                          n_mm_declined_hint{0}, n_mm_declined_gpu{0};
 
@@ -112,7 +112,8 @@ static void gen9_report(void) {
     fprintf(stderr, "gen9: quantized weights dequantized %ld (on the GPU: %ld; to F32 because of FP16 range: %ld), %.2f s "
             "(GPU %.2f; CPU path: alloc %.2f, to_float+FP16 %.2f, pack_b %.2f)\n", n_dequant.load(), n_dequant_gpu.load(),
             n_dequant_f32.load(), t_dequant_s.load(), t_deq_gpu_s.load(), t_deq_alloc_s.load(), t_deq_cpu_s.load(), t_deq_pack_s.load());
-    fprintf(stderr, "gen9: batched F32 MUL_MAT (one SGEMM per batch) %ld\n", n_mm_batched.load());
+    fprintf(stderr, "gen9: batched F32 MUL_MAT (one SGEMM per batch) %ld; GEMM epilogues writing the next GEMM's packed input %ld\n",
+            n_mm_batched.load(), n_epi_pack.load());
     fprintf(stderr, "gen9: supports_op MUL_MAT asked %ld, declined: shape/layout %ld, type %ld, batch<32 %ld, hint %ld, no GPU %ld\n",
             n_mm_asked.load(), n_mm_declined_shape.load(), n_mm_declined_type.load(), n_mm_declined_batch.load(),
             n_mm_declined_hint.load(), n_mm_declined_gpu.load());
@@ -192,7 +193,7 @@ struct gen9_context {
     ggml_backend_t cpu = nullptr;   // ggml-cpu for FLASH_ATTN_EXT nodes whose mask turns out not to be supported (created on first use)
     // packed GEMM inputs written by LayerNorm (gen9blas_layer_norm_pack), per graph_compute; two buffers in turn: reusing
     // one drops its map entries, so a late consumer packs for itself (correct in any node order)
-    struct pa_entry { gen9blas_packed_a * pa; const void * data; };
+    struct pa_entry { gen9blas_packed_a * pa; const void * data; int M = 0, K = 0; };
     std::map<const struct ggml_tensor *, pa_entry> pa_map;
     gen9blas_packed_a * pa_pool[2] = { nullptr, nullptr };
     int pa_next = 0;
@@ -404,6 +405,48 @@ static bool gen9_mul_mat_batched(struct ggml_tensor * dst) {
     return true;
 }
 
+// packed GEMM input of x (LayerNorm pack or a previous GEMM's epilogue pack): by tensor, else by data pointer for a view of
+// the same rows (the runner's 1x1 conv reads reshape views of the previous conv's output)
+static gen9blas_packed_a * pa_find(gen9_context * ctx, const struct ggml_tensor * x) {
+    auto it = ctx->pa_map.find(x);
+    // by tensor only: ggml-alloc gives freed memory to other tensors of the same shape, so a data-pointer match can be stale
+    return it != ctx->pa_map.end() && it->second.data == x->data ? it->second.pa : nullptr;
+}
+// epilogue pack (GEN9_EPI_PACK=0 off): when a later MUL_MAT of this graph reads out's rows as its F32 input with an FP16 weight,
+// the GEMM writing out also writes them as that MUL_MAT's packed input (pk_a3_f32v skipped, bit-identical)
+static const struct ggml_tensor * epi_pack_reader;   // the reading MUL_MAT's src1 found by the last epi_pack_slot
+static gen9blas_packed_a * epi_pack_slot(gen9_context * ctx, struct ggml_cgraph * cg, int from, const struct ggml_tensor * out) {
+    epi_pack_reader = nullptr;
+    // opt-in GEN9_EPI_PACK=1: correct (A/B golden) but no gain on UHD 620 (PP-DocLayoutV3: 27 of 147 packings replaced, page unchanged)
+    static const bool off = !(getenv("GEN9_EPI_PACK") && atoi(getenv("GEN9_EPI_PACK")));
+    if (off || !gen9blas_has(GEN9BLAS_FEAT_EPILOG_PACK) || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out)) return nullptr;
+    const int64_t N = out->ne[0], M = ggml_nrows(out);
+    bool found = false;
+    for (int j = from; j < cg->n_nodes && !found; j++) {
+        const struct ggml_tensor * n = cg->nodes[j];
+        if (n->op != GGML_OP_MUL_MAT) continue;
+        const struct ggml_tensor * x = n->src[1], * w = n->src[0];
+        // x must be out itself or a view chain of it (not a later tensor that got out's memory)
+        const struct ggml_tensor * b = x;
+        while (b && b != out && (b->op == GGML_OP_RESHAPE || b->op == GGML_OP_VIEW)) b = b->src[0];
+        found = b == out && x->data == out->data && x->type == GGML_TYPE_F32 && x->ne[0] == N && ggml_nrows(x) == M &&
+                x->nb[1] == (size_t) N * 4 && x->ne[2] == 1 && w->type == GGML_TYPE_F16 && is_weight(w) && w->ne[0] == N;
+        if (found) epi_pack_reader = x;
+    }
+    if (!found) return nullptr;
+    const int s = ctx->pa_next++ & 1;
+    if (!ctx->pa_pool[s]) ctx->pa_pool[s] = gen9blas_packed_a_create();
+    gen9blas_packed_a * pa = ctx->pa_pool[s];
+    for (auto it = ctx->pa_map.begin(); it != ctx->pa_map.end();) it = it->second.pa == pa ? ctx->pa_map.erase(it) : std::next(it);
+    return pa;
+}
+static void epi_pack_register(gen9_context * ctx, gen9blas_packed_a * pa, const struct ggml_tensor * out) {
+    if (pa && gen9blas_epilog_pack_done() && epi_pack_reader) {
+        gen9_context::pa_entry e; e.pa = pa; e.data = out->data; e.M = (int) ggml_nrows(out); e.K = (int) out->ne[0];
+        ctx->pa_map[epi_pack_reader] = e; n_epi_pack++;
+    } else if (pa) gen9blas_epilog_pack_done();
+}
+
 // dst[M x N] = src1[M x K] . src0^T with src0 stored N x K row-major: gemm(A = src1, B = src0 transposed).
 // F32 weights: SGEMM. F16 and quantized weights: accurate FP16 GEMM (gemm_pb_f16w); a call whose result overflows FP16 is
 // recomputed with the weights converted to F32 (rare: largest chunk sum seen on Qwen2.5-1.5B is 25x below the limit).
@@ -445,10 +488,10 @@ static bool gen9_mul_mat(gen9_context * ctx, struct ggml_tensor * dst) {
     else {
         int nonfinite = 0;
         n_mm_f16++;
-        auto pit = xh ? ctx->pa_map.end() : ctx->pa_map.find(x);
-        if (pit != ctx->pa_map.end() && pit->second.data == x->data) {   // input packed by the LayerNorm that produced it
+        gen9blas_packed_a * fpa = xh ? nullptr : pa_find(ctx, x);
+        if (fpa) {   // input packed by the LayerNorm or the GEMM epilogue that produced it
             n_pa_used++;
-            rc = gen9blas_gemm_pa_f16w_ex(pit->second.pa, p.P, (float *) dst->data, ldc, nullptr, 0, nullptr, 0, &nonfinite);
+            rc = gen9blas_gemm_pa_f16w_ex(fpa, p.P, (float *) dst->data, ldc, nullptr, 0, nullptr, 0, &nonfinite);
         } else
             rc = xh ? gen9blas_gemm_pb_f16w_h(M, (const uint16_t *) x->data, lda, p.P, (float *) dst->data, ldc, &nonfinite)
                     : gen9blas_gemm_pb_f16w(M, (const float *) x->data, lda, p.P, (float *) dst->data, ldc, &nonfinite);
@@ -1287,7 +1330,7 @@ static int gen9_layer_norm(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
       rc = pa ? gen9blas_layer_norm_pack(M, K, (const float *) x->data, K, w, b, eps, (float *) out->data, K, pa, ctx->ew_sync)
               : gen9blas_layer_norm(M, K, (const float *) x->data, K, w, b, eps, (float *) out->data, K, ctx->ew_sync); }
     if (!ew_after(ctx, rc, "NORM")) return 0;
-    if (pa) { ctx->pa_map[out] = { pa, out->data }; n_normpack++; }
+    if (pa) { gen9_context::pa_entry e; e.pa = pa; e.data = out->data; e.M = M; e.K = K; ctx->pa_map[out] = e; n_normpack++; }
     else ctx->pa_map.erase(out);
     n_ew_norm++;
     if (used == 3) n_ew_norm_wb++;
@@ -1681,17 +1724,21 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
         }
     }
     int rc, nonfinite = 0;
+    gen9blas_packed_a * opa = nullptr;
     {
         std::lock_guard<std::mutex> lk(gpu_mu);
         packed_t p = get_packed(ctx, w);
         if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
-        auto pit = xh ? ctx->pa_map.end() : ctx->pa_map.find(x);
+        gen9blas_packed_a * fpa = xh ? nullptr : pa_find(ctx, x);
+        opa = epi_pack_slot(ctx, cg, i + used, out);
+        if (opa && opa == fpa) opa = nullptr;   // never overwrite the input being read
+        if (opa) gen9blas_epilog_pack_next(opa);
         if (xh)
             rc = gen9blas_gemm_pb_f16w_h_ex(M, (const uint16_t *) x->data, (int) (x->nb[1] / 2), p.P, (float *) out->data,
                                             (int) (out->nb[1] / sizeof(float)), (const float *) bias->data, gelu, R, ldr, &nonfinite);
-        else if (pit != ctx->pa_map.end() && pit->second.data == x->data) {
+        else if (fpa) {
             n_pa_used++;
-            rc = gen9blas_gemm_pa_f16w_ex(pit->second.pa, p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)),
+            rc = gen9blas_gemm_pa_f16w_ex(fpa, p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)),
                                           (const float *) bias->data, gelu, R, ldr, &nonfinite);
         } else
             rc = gen9blas_gemm_pb_f16w_ex(M, (const float *) x->data, (int) (x->nb[1] / sizeof(float)), p.P, (float *) out->data,
@@ -1699,11 +1746,13 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
         if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
     }
     (void) K;
+    if (rc || nonfinite) gen9blas_epilog_pack_done();   // no packed output kept
     if (rc) { fprintf(stderr, "gen9: fused MUL_MAT %s failed: %s\n", w->name, gen9blas_error()); return 0; }
     if (nonfinite) {   // FP16 overflow: the MUL_MAT alone the usual way (it redoes it in F32), then the next nodes one by one
         n_epi_fallback++;
         return gen9_mul_mat(ctx, mm) ? 1 : -1;
     }
+    epi_pack_register(ctx, opa, out);
     n_epi++; n_mm_f16++; if (gelu == 1) n_epi_gelu++; else if (gelu) n_epi_act++; if (R) n_epi_res++;
     return used;
 }
@@ -1774,10 +1823,13 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
     }
     struct ggml_tensor wtm = *w; wtm.data = wt.data(); wtm.nb[1] = (size_t) K * 2; wtm.nb[2] = wtm.nb[3] = (size_t) K * OC * 2;
     int rc, nonfinite = 0;
+    gen9blas_packed_a * opa = nullptr;
     {
         std::lock_guard<std::mutex> lk(gpu_mu);
         packed_t p = get_packed(ctx, &wtm);
         if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
+        opa = epi_pack_slot(ctx, cg, i + used, out);
+        if (opa) gen9blas_epilog_pack_next(opa);
         // opt-in GEN9_CONV_DIRECT=1: bit-identical, but on UHD 620 not faster (each 16-column panel reloads and converts A:
         // 279 ms of conv GEMM vs im2col_nhwc_pack + hgemm_kc_v; PP-DocLayoutV3 page 0.94-0.97 vs 0.91-0.94 s on gp)
         static const bool direct = getenv("GEN9_CONV_DIRECT") && atoi(getenv("GEN9_CONV_DIRECT"));
@@ -1801,8 +1853,10 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
         if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
     }
 conv_done:
+    if (rc || nonfinite) { if (opa) gen9blas_epilog_pack_done(); opa = nullptr; }
     if (rc) { fprintf(stderr, "gen9: conv pack failed: %s\n", gen9blas_error()); return 0; }
     if (nonfinite) { n_conv_pack_fallback++; return 0; }   // FP16 overflow: the caller redoes it unfused (im2col materialized)
+    epi_pack_register(ctx, opa, out);
     n_conv_pack++; n_epi++; n_mm_f16++; if (gelu) n_epi_act++;
     ctx->im2col_deferred.erase(im);
     return used;
