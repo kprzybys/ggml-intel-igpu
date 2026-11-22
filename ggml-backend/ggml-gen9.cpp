@@ -202,6 +202,7 @@ struct gen9_context {
     // needs the real im2col tensor writes it first (materialize)
     std::set<const struct ggml_tensor *> im2col_deferred;
     std::map<const void *, std::vector<ggml_fp16_t>> tm_w;
+    std::map<const void *, std::vector<ggml_fp16_t>> tm_wg;   // tm_w with each kernel row padded (tap-shift GEN9_CONV_TS_KPAD=1)
     gen9blas_packed_a * pa_conv[2] = { nullptr, nullptr };
     size_t pa_conv_bytes = 0;
     int pa_conv_next = 0;
@@ -1831,46 +1832,65 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
                 for (int t = 0; t < KK; t++) wt[(size_t) o * K + (size_t) t * C + c] = src[(size_t) o * (w->nb[1] / 2) + (size_t) c * KK + t];
     }
     struct ggml_tensor wtm = *w; wtm.data = wt.data(); wtm.nb[1] = (size_t) K * 2; wtm.nb[2] = wtm.nb[3] = (size_t) K * OC * 2;
+    // tap-shift packed A (gen9blas_conv_ts_pack: KW column-shifted copies instead of the KH * KW-fold im2col, bit-identical) for
+    // stride-1 convs whose GEMM rows grow by at most GEN9_CONV_TS_WASTE (default 1.2; output columns rounded up to 16 and
+    // KH - 1 extra rows per 16-column strip); GEN9_CONV_TS=0 turns it off. K % 32 != 0 (C = 48: K 432) only with the opt-in
+    // GEN9_CONV_TS_KPAD=1: each kernel row padded with zeros (weight K 480, tm_wg), not bit-identical (other FP16 chunk bounds)
+    static const bool ts_on = !(getenv("GEN9_CONV_TS") && !atoi(getenv("GEN9_CONV_TS")));
+    static const bool ts_kpad = getenv("GEN9_CONV_TS_KPAD") && atoi(getenv("GEN9_CONV_TS_KPAD"));
+    static const double ts_waste = getenv("GEN9_CONV_TS_WASTE") ? atof(getenv("GEN9_CONV_TS_WASTE")) : 1.2;
+    const int ts_S = (OW + 15) / 16, ts_R2 = OH + KH - 1;
+    bool ts = ts_on && gelu != 1 && pp[0] == 1 && pp[1] == 1 && pp[4] == 1 && pp[5] == 1 && KH > 1 && KW <= 16 &&
+              gen9blas_has(GEN9BLAS_FEAT_CONV_TAPSHIFT) && (double) ts_S * 16 * ts_R2 <= ts_waste * OH * OW;
+    const int Kts = ts ? gen9blas_conv_ts_k(KH, KW, C, ts_kpad) : K, W3 = Kts / (KH > 0 ? KH : 1);
+    if (ts && (Kts % 32 != 0 || W3 < KW * C)) ts = false;
+    struct ggml_tensor wtg = wtm;
+    if (ts && Kts != K) {   // padded rows: k = kh * W3 + kw * C + c
+        auto & g = ctx->tm_wg[w->data];
+        if (g.empty()) {
+            g.assign((size_t) OC * Kts, ggml_fp16_t());
+            for (int o = 0; o < OC; o++)
+                for (int kh = 0; kh < KH; kh++)
+                    memcpy(&g[(size_t) o * Kts + (size_t) kh * W3], &wt[(size_t) o * K + (size_t) kh * KW * C], (size_t) KW * C * 2);
+        }
+        wtg.data = g.data(); wtg.ne[0] = Kts; wtg.nb[1] = (size_t) Kts * 2; wtg.nb[2] = wtg.nb[3] = (size_t) Kts * OC * 2;
+    }
     int rc, nonfinite = 0;
     gen9blas_packed_a * opa = nullptr;
     {
         std::lock_guard<std::mutex> lk(gpu_mu);
-        packed_t p = get_packed(ctx, &wtm);
-        if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
         opa = epi_pack_slot(ctx, cg, i + used, out);
-        if (opa) gen9blas_epilog_pack_next(opa);
+        if (opa) { ts = false; gen9blas_epilog_pack_next(opa); }
+        packed_t p = get_packed(ctx, ts ? &wtg : &wtm);
+        if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); if (opa) gen9blas_epilog_pack_done(); return 0; }
         // opt-in GEN9_CONV_DIRECT=1: bit-identical, but on UHD 620 not faster (each 16-column panel reloads and converts A:
         // 279 ms of conv GEMM vs im2col_nhwc_pack + hgemm_kc_v; PP-DocLayoutV3 page 0.94-0.97 vs 0.91-0.94 s on gp)
         static const bool direct = getenv("GEN9_CONV_DIRECT") && atoi(getenv("GEN9_CONV_DIRECT"));
-        if (direct && gen9blas_has(GEN9BLAS_FEAT_CONV_DIRECT)) {   // implicit im2col inside the GEMM kernel: no packed-A buffer
+        if (direct && Kts == K && gen9blas_has(GEN9BLAS_FEAT_CONV_DIRECT)) {   // implicit im2col inside the GEMM kernel: no packed-A buffer
             rc = gen9blas_conv_nhwc_f16w_ex(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
                                             (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
                                             pp[4], pp[5], p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)), bias, gelu, &nonfinite);
             if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
             goto conv_done;
         }
-        // tap-shift packed A (gen9blas_conv_ts_pack: KW column-shifted copies instead of the KH * KW-fold im2col, bit-identical) for
-        // stride-1 convs whose GEMM rows grow by at most GEN9_CONV_TS_WASTE (default 1.2; output columns rounded up to 16 and
-        // KH - 1 extra rows per 16-column strip); GEN9_CONV_TS=0 turns it off
-        static const bool ts_on = !(getenv("GEN9_CONV_TS") && !atoi(getenv("GEN9_CONV_TS")));
-        static const double ts_waste = getenv("GEN9_CONV_TS_WASTE") ? atof(getenv("GEN9_CONV_TS_WASTE")) : 1.2;
-        const int ts_S = (OW + 15) / 16, ts_R2 = OH + KH - 1;
-        const bool ts = ts_on && !opa && gelu != 1 && pp[0] == 1 && pp[1] == 1 && pp[4] == 1 && pp[5] == 1 && KH > 1 &&
-                        gen9blas_has(GEN9BLAS_FEAT_CONV_TAPSHIFT) && (KW * C) % 16 == 0 && (K % 32) == 0 &&
-                        (double) ts_S * 16 * ts_R2 <= ts_waste * OH * OW;
         size_t need = (size_t) (M + 15) / 16 * 16 * (size_t) ((K + 63) / 64 * 64) * 2 + 4096;
         if (ts) {
             const size_t nt = (size_t) N * ts_S * ts_R2, rows = KH * ((nt + KH - 1) / KH) + KH - 1;
-            need = std::max(need, rows * (size_t) (KW * C) * 16 * 2 + 4096);
+            need = std::max(need, rows * (size_t) W3 * 16 * 2 + 4096);
         }
         if (need > ctx->pa_conv_bytes) { gen9blas_flush(); ctx->pa_conv_bytes = need; }   // the buffer may be reallocated: nothing in flight
         const int s = ctx->pa_conv_next++ & 1;
         if (!ctx->pa_conv[s]) ctx->pa_conv[s] = gen9blas_packed_a_create();
         gen9blas_packed_a * pa = ctx->pa_conv[s];
         rc = ts ? gen9blas_conv_ts_pack(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
-                                        (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[2], pp[3], pa, 0)
+                                        (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[2], pp[3], Kts != K, pa, 0)
                 : GEN9BLAS_DECLINED;
         if (rc == 0) n_conv_ts++;
+        if (rc == GEN9BLAS_DECLINED && ts && Kts != K) {   // padded weight but no tap-shift: the plain tap-major packing
+            if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+            p = get_packed(ctx, &wtm);
+            if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
+        }
         if (rc == GEN9BLAS_DECLINED)
             rc = gen9blas_im2col_nhwc_pack(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
                                            (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
