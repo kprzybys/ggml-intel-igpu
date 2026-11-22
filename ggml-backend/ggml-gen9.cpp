@@ -1434,6 +1434,20 @@ static bool gen9_cpy(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     const struct ggml_tensor * a = node->src[0];
     const size_t ea = ggml_type_size(a->type), ed = ggml_type_size(node->type);
     if ((uintptr_t) a->data % ea || (uintptr_t) node->data % ed) { cpu_node(ctx, cg, i); n_ew_cpy_cpu++; return true; }
+    // F32 copy of a view whose dims 0..1 are one contiguous run per (i2, i3) into a contiguous result (a crop such as the
+    // runner's SAME_UPPER conv): rows through gen9blas_copy_rows_f32 instead of one element per work-item
+    if (a->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_are_same_shape(a, node) && ggml_is_contiguous(node) &&
+        a->nb[0] == 4 && a->nb[1] == (size_t) a->ne[0] * 4 && (a->ne[3] == 1 || a->nb[3] == (size_t) a->ne[2] * a->nb[2]) &&
+        a->nb[2] % 4 == 0 && a->ne[0] * a->ne[1] <= INT_MAX && gen9blas_has(GEN9BLAS_FEAT_COPY_ROWS)) {
+        const int64_t cols = a->ne[0] * a->ne[1];
+        int rc;
+        { std::lock_guard<std::mutex> lk(gpu_mu);
+          rc = gen9blas_copy_rows_f32(a->ne[2] * a->ne[3], (int) cols, (const float *) a->data, (int64_t) (a->nb[2] / 4), (float *) node->data, cols,
+                                      ctx->ew_sync); }
+        if (!ew_after(ctx, rc, "CPY")) return false;
+        n_ew_cpy++;
+        return true;
+    }
     long sne[4], snb[4], dne[4], dnb[4];
     gen9_shape(a, sne, snb); gen9_shape(node, dne, dnb);
     int rc;
