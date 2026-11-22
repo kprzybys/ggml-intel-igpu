@@ -1266,8 +1266,7 @@ static bool im2col_ok(const struct ggml_tensor * op) {
     // channels-last source (an NHWC tensor seen through a permuted view: channel stride 1 element): gen9blas_im2col_nhwc
     if (is2 && im2col_nhwc_src(x)) {
         const int64_t KK = k->ne[0] * k->ne[1];
-        return KK <= 16 && x->ne[3] == 1 && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_IM2COL_NHWC) && x->ne[2] <= INT_MAX &&
-               op->ne[1] * op->ne[2] >= ew_min_rows();
+        return KK <= 16 && x->ne[3] == 1 && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_IM2COL_NHWC) && x->ne[2] <= INT_MAX;   // no size threshold: ggml-cpu's im2col asserts on this layout
     }
     if (x->nb[0] != 4 || (is2 && x->nb[1] != (size_t) x->ne[0] * 4)) return false;
     const int64_t N = is2 ? x->ne[3] : x->ne[2], IC = is2 ? x->ne[2] : x->ne[1], KK = (is2 ? k->ne[1] : 1) * k->ne[0];
@@ -1420,7 +1419,8 @@ static void ew_begin(gen9_context * ctx, struct ggml_cgraph * cg) {
         if (!(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
         // stream attention may run as the queued decoding kernel: its O must live in a span like an elementwise result
         any |= is_ew_op(n->op) || (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[0]->ne[3] > 1);
-        waits |= n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_FLASH_ATTN_EXT || n->op == GGML_OP_GATED_DELTA_NET;
+        waits |= n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_FLASH_ATTN_EXT || n->op == GGML_OP_GATED_DELTA_NET
+                 || (n->op == GGML_OP_IM2COL && im2col_nhwc_src(n->src[1]));   // ggml-cpu's im2col cannot read channels-last
         // only nodes that write: a RESHAPE/VIEW/PERMUTE/TRANSPOSE/NONE node of a weight lives in the weights' buffer,
         // which NeMo-Speech.cpp maps read-only from the GGUF without marking it WEIGHTS -> a writable span on it made
         // every execbuffer fail with EFAULT ("Bad address")
