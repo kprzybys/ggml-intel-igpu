@@ -66,6 +66,7 @@ static std::atomic<long> n_fa_f32kv{0}, n_mm_forced_f32{0}, n_ew_im2col{0}, n_ew
 // on Gen9 the recurrent kernel is as fast as ggml-cpu with 8 threads (32 heads x 512 tokens: 24 vs 25 ms) and the extra
 // splits made OvisOCR3 pp512 9 % slower (247 -> 226 t/s, kp 2026-11-22, results/gdn-ovisocr3-kp-2026-11-22.txt)
 static std::atomic<long> n_gdn{0}, n_gdn_asked{0}, n_gdn_declined{0}, n_gdn_cpu{0}, n_ew_l2n{0};
+static std::atomic<long> n_conv_pack{0}, n_conv_pack_fallback{0}, n_conv_deferred{0};   // conv via gen9blas_im2col_nhwc_pack
 static std::atomic<long> n_epi_act{0};   // MUL_MAT + bias + ReLU / SiLU in the epilogue
 static bool gdn_off(void) { static const bool v = [] { const char * e = getenv("GEN9_GDN"); return !(e && !strcmp(e, "1")); }(); return v; }
 static std::atomic<long> n_fa_tail{0}, n_fa_cpu_tail{0};   // n_k not a multiple of 16: rounded up on the GPU / V tail not finite
@@ -132,6 +133,8 @@ static void gen9_report(void) {
             "(%ld runs, %ld with K/V gathered), computed by ggml-cpu %ld\n", n_fa_blk.load(), n_fa_blk_runs.load(),
             n_fa_blk_gather.load(), n_fa_cpu_blk.load());
     fprintf(stderr, "gen9: MUL_MAT + bias + ReLU/SiLU in the epilogue %ld\n", n_epi_act.load());
+    fprintf(stderr, "gen9: conv as im2col packed straight into the GEMM input %ld of %ld deferred IM2COL (FP16 overflow -> unfused %ld)\n",
+            n_conv_pack.load(), n_conv_deferred.load(), n_conv_pack_fallback.load());
     fprintf(stderr, "gen9: GATED_DELTA_NET on the GPU %ld (library error -> ggml-cpu %ld); supports_op asked %ld, declined %ld; L2_NORM on the GPU %ld\n",
             n_gdn.load(), n_gdn_cpu.load(), n_gdn_asked.load(), n_gdn_declined.load(), n_ew_l2n.load());
     if (prof_on()) {
@@ -191,8 +194,17 @@ struct gen9_context {
     std::map<const struct ggml_tensor *, pa_entry> pa_map;
     gen9blas_packed_a * pa_pool[2] = { nullptr, nullptr };
     int pa_next = 0;
+    // conv = channels-last IM2COL + MUL_MAT: the IM2COL is deferred and written straight as the packed GEMM input (K tap-major,
+    // gen9blas_im2col_nhwc_pack) with the weight's K permuted to match (tm_w, kept for the cached packing); a consumer that
+    // needs the real im2col tensor writes it first (materialize)
+    std::set<const struct ggml_tensor *> im2col_deferred;
+    std::map<const void *, std::vector<ggml_fp16_t>> tm_w;
+    gen9blas_packed_a * pa_conv[2] = { nullptr, nullptr };
+    size_t pa_conv_bytes = 0;
+    int pa_conv_next = 0;
     ~gen9_context() {
         for (auto * pa : pa_pool) gen9blas_packed_a_free(pa);
+        for (auto * pa : pa_conv) gen9blas_packed_a_free(pa);
         if (cpu) ggml_backend_free(cpu);
         std::lock_guard<std::mutex> lk(gpu_mu);
         if (--g_wcache.refs == 0) { for (auto & kv : cache) gen9blas_packed_b_free(kv.second.P); cache.clear(); cached_bytes = 0; }
@@ -1545,6 +1557,95 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     return used;
 }
 
+// Deferred channels-last IM2COL (see gen9_context::im2col_deferred): IM2COL [F16] -> RESHAPE -> MUL_MAT with an F16 weight,
+// each the only use of the previous, C % 16 == 0. GEN9_CONV_PACK=0 turns it off.
+static bool conv_pack_off(void) { static const bool v = getenv("GEN9_CONV_PACK") && !atoi(getenv("GEN9_CONV_PACK")); return v; }
+static bool im2col_pack_ok(struct ggml_cgraph * cg, int i) {
+    const struct ggml_tensor * im = cg->nodes[i], * x = im->src[1];
+    if (conv_pack_off() || !gen9blas_has(GEN9BLAS_FEAT_IM2COL_PACK) || im->type != GGML_TYPE_F16 || ggml_get_op_params_i32(im, 6) != 1 ||
+        !im2col_nhwc_src(x) || x->ne[2] % 16 != 0 || i + 2 >= cg->n_nodes || !ggml_node_has_n_uses(cg, i, 1)) return false;
+    const struct ggml_tensor * r = cg->nodes[i + 1], * mm = cg->nodes[i + 2];
+    if (!(r->op == GGML_OP_RESHAPE && r->src[0] == im && mm->op == GGML_OP_MUL_MAT && mm->src[1] == r &&
+          mm->src[0]->type == GGML_TYPE_F16 && is_weight(mm->src[0]) && mm->src[0]->ne[0] == im->ne[0])) return false;
+    // ggml counts no uses for view nodes (RESHAPE: 0): no other node of this graph may read the reshape or the im2col
+    for (int j = i + 3; j < cg->n_nodes; j++)
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            const struct ggml_tensor * sj = cg->nodes[j]->src[k];
+            if (sj && (sj == r || sj == im || sj->view_src == im)) return false;
+        }
+    return !(r->flags & GGML_TENSOR_FLAG_OUTPUT) && !(im->flags & GGML_TENSOR_FLAG_OUTPUT);
+}
+static const struct ggml_tensor * deferred_of(gen9_context * ctx, const struct ggml_tensor * t) {
+    if (ctx->im2col_deferred.empty() || !t) return nullptr;
+    const struct ggml_tensor * b = t->op == GGML_OP_RESHAPE ? t->src[0] : t->view_src ? t->view_src : t;
+    return ctx->im2col_deferred.count(b) ? b : nullptr;
+}
+static bool gen9_im2col(gen9_context * ctx, struct ggml_tensor * node);
+static bool materialize(gen9_context * ctx, const struct ggml_tensor * im) {
+    ctx->im2col_deferred.erase(im);
+    return gen9_im2col(ctx, (struct ggml_tensor *) im);
+}
+static packed_t get_packed(gen9_context * ctx, const struct ggml_tensor * w);
+// the conv as one packed-input GEMM: im2col written as the packed input, weight K permuted to tap-major, bias / ReLU / SiLU in
+// the epilogue when the next nodes are ADD(bias) [+ act] as in gen9_try_epi. Returns the nodes consumed (>= 1) or 0 (not done:
+// the caller materializes the im2col) or -1 (error).
+static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i, const struct ggml_tensor * im) {
+    struct ggml_tensor * mm = cg->nodes[i];
+    const struct ggml_tensor * w = mm->src[0], * x = im->src[1];
+    if (!rows_f32(mm)) return 0;
+    const int32_t * pp = (const int32_t *) im->op_params;
+    const int C = (int) x->ne[2], KH = (int) im->src[0]->ne[1], KW = (int) im->src[0]->ne[0], KK = KH * KW, K = (int) w->ne[0], OC = (int) w->ne[1];
+    const int OW = (int) im->ne[1], OH = (int) im->ne[2], N = (int) im->ne[3], M = (int) mm->ne[1];
+    if (K != C * KK || M != N * OH * OW) return 0;
+    struct ggml_tensor * out = mm; const float * bias = nullptr; int gelu = 0, used = 1;
+    if (i + 1 < cg->n_nodes && ggml_node_has_n_uses(cg, i, 1)) {
+        struct ggml_tensor * add = cg->nodes[i + 1];
+        if (add->op == GGML_OP_ADD && add->src[0] == mm && ggml_are_same_shape(add, mm) && rows_f32(add) && rows_f32(add->src[1]) &&
+            add->src[1]->ne[0] == OC && add->src[1]->ne[1] == 1 && !overlap(add->src[1], add)) {
+            out = add; bias = (const float *) add->src[1]->data; used = 2;
+            if (i + 2 < cg->n_nodes && ggml_node_has_n_uses(cg, i + 1, 1)) {
+                struct ggml_tensor * nx = cg->nodes[i + 2];
+                const enum ggml_unary_op uo = nx->op == GGML_OP_UNARY ? ggml_get_unary_op(nx) : GGML_UNARY_OP_COUNT;
+                if ((uo == GGML_UNARY_OP_GELU || (act_epi_on() && (uo == GGML_UNARY_OP_RELU || uo == GGML_UNARY_OP_SILU))) &&
+                    nx->src[0] == add && ggml_are_same_shape(nx, add) && rows_f32(nx)) {
+                    gelu = uo == GGML_UNARY_OP_GELU ? 1 : uo == GGML_UNARY_OP_RELU ? 2 : 3; out = nx; used = 3;
+                }
+            }
+        }
+    }
+    auto & wt = ctx->tm_w[w->data];
+    if (wt.empty()) {   // [OC][C * KK] (k = c * KK + t, ggml's IM2COL order) -> [OC][KK * C] (k = t * C + c)
+        wt.resize((size_t) OC * K);
+        const ggml_fp16_t * src = (const ggml_fp16_t *) w->data;
+        for (int o = 0; o < OC; o++)
+            for (int c = 0; c < C; c++)
+                for (int t = 0; t < KK; t++) wt[(size_t) o * K + (size_t) t * C + c] = src[(size_t) o * (w->nb[1] / 2) + (size_t) c * KK + t];
+    }
+    struct ggml_tensor wtm = *w; wtm.data = wt.data(); wtm.nb[1] = (size_t) K * 2; wtm.nb[2] = wtm.nb[3] = (size_t) K * OC * 2;
+    int rc, nonfinite = 0;
+    {
+        std::lock_guard<std::mutex> lk(gpu_mu);
+        packed_t p = get_packed(ctx, &wtm);
+        if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
+        const size_t need = (size_t) (M + 15) / 16 * 16 * (size_t) ((K + 63) / 64 * 64) * 2 + 4096;
+        if (need > ctx->pa_conv_bytes) { gen9blas_flush(); ctx->pa_conv_bytes = need; }   // the buffer may be reallocated: nothing in flight
+        const int s = ctx->pa_conv_next++ & 1;
+        if (!ctx->pa_conv[s]) ctx->pa_conv[s] = gen9blas_packed_a_create();
+        gen9blas_packed_a * pa = ctx->pa_conv[s];
+        rc = gen9blas_im2col_nhwc_pack(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
+                                       (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
+                                       pp[4], pp[5], pa, 0);
+        if (!rc) rc = gen9blas_gemm_pa_f16w_ex(pa, p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)), bias, gelu, nullptr, 0,
+                                               &nonfinite);
+        if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+    }
+    if (rc) { fprintf(stderr, "gen9: conv pack failed: %s\n", gen9blas_error()); return 0; }
+    if (nonfinite) { n_conv_pack_fallback++; return 0; }   // FP16 overflow: the caller redoes it unfused (im2col materialized)
+    n_conv_pack++; n_epi++; n_mm_f16++; if (gelu) n_epi_act++;
+    ctx->im2col_deferred.erase(im);
+    return used;
+}
+
 // GATED_DELTA_NET (gen9blas_gated_delta_net: recurrent, the state of each head in registers for the whole batch). It waits
 // for its result (one wait per linear-attention layer); a library error recomputes the node on ggml-cpu.
 // L2_NORM (q / k of the linear attention, strided views), queued like RMS_NORM
@@ -1628,6 +1729,12 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                     ew_flush(ctx); mm_f32_recompute(node); n_mm_forced_f32++; pk = PR_MM; break;
                 }
                 if (ctx->nw) ctx->ew_pending = true;   // no-wait products: a CPU node or the split end must flush first
+                if (const struct ggml_tensor * im = deferred_of(ctx, node->src[1])) {   // conv: im2col straight into the packed input
+                    const int used = gen9_try_conv_pack(ctx, cgraph, i, im);
+                    if (used < 0) return GGML_STATUS_FAILED;
+                    if (used > 0) { i += used - 1; pk = PR_EPI; break; }
+                    if (!materialize(ctx, im)) return GGML_STATUS_FAILED;
+                }
                 if (gen9_try_ffn(ctx, cgraph, i)) { i += 3; pk = PR_FFN; break; }
                 if (gen9_try_multi(ctx, cgraph, i)) { pk = PR_QKV; break; }
                 {
@@ -1683,6 +1790,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                 pk = PR_GELU;
                 break;
             case GGML_OP_IM2COL:
+                if (!ctx->ew_cpu && im2col_pack_ok(cgraph, i)) { ctx->im2col_deferred.insert(node); n_conv_deferred++; n_noop++; break; }
                 if (ctx->ew_cpu) { cpu_node(ctx, cgraph, i); n_ew_cpu_nodes++; pk = PR_EWCPU; break; }
                 if (!gen9_im2col(ctx, node)) return GGML_STATUS_FAILED;
                 pk = PR_GELU;
@@ -1726,6 +1834,8 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
             pr_t[pk] = pr_t[pk] + dt; pr_flop[pk] = pr_flop[pk] + fl; pr_n[pk]++;
         }
     }
+    while (!ctx->im2col_deferred.empty())   // never left: its MUL_MAT is in the same graph; written anyway for any other reader
+        if (!materialize(ctx, *ctx->im2col_deferred.begin())) return GGML_STATUS_FAILED;
     if (ctx->nw) {
         std::lock_guard<std::mutex> lk(gpu_mu);
         if (gen9blas_flush()) { fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error()); return GGML_STATUS_FAILED; }
