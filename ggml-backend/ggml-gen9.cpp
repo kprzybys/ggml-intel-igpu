@@ -2230,8 +2230,15 @@ static int64_t ew_tokens(const struct ggml_tensor * op) {
     const int64_t r = ggml_nrows(op);
     return op->ne[2] > 1 || op->ne[3] > 1 ? r / std::max<int64_t>(op->ne[1], 1) : r;
 }
+// GEN9_EW_MIN_ELEMS: elementwise ops with fewer elements stay on ggml-cpu (default 0: no floor). The PP-DocLayoutV3 runner sets it
+// so the decoder's 1200-element box arithmetic stays in the CPU split around it instead of ping-ponging (Fable round 2)
+static int64_t ew_min_elems(void) {
+    static const int64_t v = [] { const char * e = getenv("GEN9_EW_MIN_ELEMS"); return e ? (int64_t) atoll(e) : (int64_t) 0; }();
+    return v;
+}
 static bool gen9_supports_ew(const struct ggml_tensor * op) {
     n_ew_asked++;
+    if (ggml_nelements(op) < ew_min_elems()) return false;
     auto f32_rows = [](const struct ggml_tensor * t) {
         return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && fits_int(t->ne[0]) && fits_int(ggml_nrows(t));
     };
