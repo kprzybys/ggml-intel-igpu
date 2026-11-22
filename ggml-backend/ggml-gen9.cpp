@@ -1449,8 +1449,33 @@ static std::atomic<long> n_ew_concat{0};
 // opt-in GEN9_CONCAT=1: gen9blas_cpy_any moves one element per work-item (~7 GB/s), so ggml-cpu's concat is faster
 // (PP-DocLayoutV3 on UHD 620: page -113..-150 ms with CONCAT back on the CPU; Fable diagnosis 2026-11-22)
 static bool concat_on(void) { static const bool v = getenv("GEN9_CONCAT") && atoi(getenv("GEN9_CONCAT")); return v; }
+// the row-copy path (contiguous F32) is on by default; GEN9_CONCAT=0 sends every CONCAT to ggml-cpu
+static bool concat_off(void) { static const bool v = getenv("GEN9_CONCAT") && !atoi(getenv("GEN9_CONCAT")); return v; }
+// fast path: F32, both inputs and the result contiguous: each input is rows of nb[d+1] bytes (its dims 0..d) going to rows of
+// the result's nb[d+1] -> gen9blas_copy_rows_f32 (4 floats per work-item)
+static bool concat_rows_ok(const struct ggml_tensor * op) {
+    const int d = ggml_get_op_params_i32(op, 0);
+    return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && d >= 0 && d < 4 &&
+           gen9blas_has(GEN9BLAS_FEAT_COPY_ROWS);
+}
 static bool gen9_concat(gen9_context * ctx, struct ggml_tensor * node) {
     const int d = ggml_get_op_params_i32(node, 0);
+    if (concat_rows_ok(node)) {
+        int rc = 0;
+        size_t off = 0;
+        const int64_t ldd = d < 3 ? (int64_t) (node->nb[d + 1] / 4) : ggml_nelements(node);
+        for (int s = 0; s < 2 && !rc; s++) {
+            const struct ggml_tensor * a = node->src[s];
+            const int64_t cols = d < 3 ? (int64_t) (a->nb[d + 1] / 4) : ggml_nelements(a), rows = ggml_nelements(a) / cols;
+            std::lock_guard<std::mutex> lk(gpu_mu);
+            rc = cols > INT_MAX ? 1 : gen9blas_copy_rows_f32(rows, (int) cols, (const float *) a->data, cols, (float *) ((char *) node->data + off), ldd, ctx->ew_sync);
+            off += (size_t) a->ne[d] * node->nb[d];
+        }
+        if (!ew_after(ctx, rc, "CONCAT")) return false;
+        n_ew_concat++;
+        return true;
+    }
     const int tt = node->type == GGML_TYPE_F16 ? GEN9BLAS_H : GEN9BLAS_S;
     int rc = 0;
     for (int s = 0; s < 2 && !rc; s++) {
@@ -2146,7 +2171,7 @@ static bool gen9_supports_ew(const struct ggml_tensor * op) {
             auto al = [](const struct ggml_tensor * t, size_t e) { return t->nb[0] % e == 0 && t->nb[1] % e == 0 && t->nb[2] % e == 0 && t->nb[3] % e == 0; };
             ok = b && d >= 0 && d < 4 && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && a->type == op->type && b->type == op->type &&
                  al(a, ggml_type_size(a->type)) && al(b, ggml_type_size(b->type)) && al(op, ggml_type_size(op->type)) &&
-                 gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_CPY) && ggml_nelements(op) >= 4096 && concat_on();
+                 gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_CPY) && ggml_nelements(op) >= 4096 && (concat_rows_ok(op) ? !concat_off() : concat_on());
             break;
         }
         case GGML_OP_UPSCALE: {
