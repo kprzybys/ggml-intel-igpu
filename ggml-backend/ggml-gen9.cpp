@@ -66,6 +66,7 @@ static std::atomic<long> n_fa_f32kv{0}, n_mm_forced_f32{0}, n_ew_im2col{0}, n_ew
 // on Gen9 the recurrent kernel is as fast as ggml-cpu with 8 threads (32 heads x 512 tokens: 24 vs 25 ms) and the extra
 // splits made OvisOCR3 pp512 9 % slower (247 -> 226 t/s, kp 2026-11-22, results/gdn-ovisocr3-kp-2026-11-22.txt)
 static std::atomic<long> n_gdn{0}, n_gdn_asked{0}, n_gdn_declined{0}, n_gdn_cpu{0}, n_ew_l2n{0};
+static std::atomic<long> n_epi_act{0};   // MUL_MAT + bias + ReLU / SiLU in the epilogue
 static bool gdn_off(void) { static const bool v = [] { const char * e = getenv("GEN9_GDN"); return !(e && !strcmp(e, "1")); }(); return v; }
 static std::atomic<long> n_fa_tail{0}, n_fa_cpu_tail{0};   // n_k not a multiple of 16: rounded up on the GPU / V tail not finite
 static std::atomic<long> n_fa_blk{0}, n_fa_blk_runs{0}, n_fa_blk_gather{0}, n_fa_cpu_blk{0};   // general masks (fa_mask_runs)
@@ -130,6 +131,7 @@ static void gen9_report(void) {
     fprintf(stderr, "gen9: FLASH_ATTN_EXT general masks (several sequences, wrapped cache, kv_rows not identity): on the GPU %ld "
             "(%ld runs, %ld with K/V gathered), computed by ggml-cpu %ld\n", n_fa_blk.load(), n_fa_blk_runs.load(),
             n_fa_blk_gather.load(), n_fa_cpu_blk.load());
+    fprintf(stderr, "gen9: MUL_MAT + bias + ReLU/SiLU in the epilogue %ld\n", n_epi_act.load());
     fprintf(stderr, "gen9: GATED_DELTA_NET on the GPU %ld (library error -> ggml-cpu %ld); supports_op asked %ld, declined %ld; L2_NORM on the GPU %ld\n",
             n_gdn.load(), n_gdn_cpu.load(), n_gdn_asked.load(), n_gdn_declined.load(), n_ew_l2n.load());
     if (prof_on()) {
@@ -1254,11 +1256,20 @@ static int gen9_layer_norm(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
 
 // ggml IM2COL (conv_1d / conv_2d front end) as ggml-cpu: F32 input with contiguous rows, F32 or F16 output.
 static int ew_min_rows(void);
+static bool im2col_nhwc_src(const struct ggml_tensor * x) {   // [W, H, C, N] view of [C, W, H, N] data
+    return x->nb[2] == 4 && x->nb[0] % 4 == 0 && x->nb[1] % 4 == 0 && x->nb[3] % 4 == 0 && x->nb[0] >= (size_t) x->ne[2] * 4;
+}
 static bool im2col_ok(const struct ggml_tensor * op) {
     const struct ggml_tensor * k = op->src[0], * x = op->src[1];
     const bool is2 = ggml_get_op_params_i32(op, 6) == 1;
-    if (!k || !x || x->type != GGML_TYPE_F32 || (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) || !ggml_is_contiguous(op) ||
-        x->nb[0] != 4 || (is2 && x->nb[1] != (size_t) x->ne[0] * 4)) return false;
+    if (!k || !x || x->type != GGML_TYPE_F32 || (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) || !ggml_is_contiguous(op)) return false;
+    // channels-last source (an NHWC tensor seen through a permuted view: channel stride 1 element): gen9blas_im2col_nhwc
+    if (is2 && im2col_nhwc_src(x)) {
+        const int64_t KK = k->ne[0] * k->ne[1];
+        return KK <= 16 && x->ne[3] == 1 && gpu_ok() && gen9blas_has(GEN9BLAS_FEAT_IM2COL_NHWC) && x->ne[2] <= INT_MAX &&
+               op->ne[1] * op->ne[2] >= ew_min_rows();
+    }
+    if (x->nb[0] != 4 || (is2 && x->nb[1] != (size_t) x->ne[0] * 4)) return false;
     const int64_t N = is2 ? x->ne[3] : x->ne[2], IC = is2 ? x->ne[2] : x->ne[1], KK = (is2 ? k->ne[1] : 1) * k->ne[0];
     const int64_t OH = is2 ? op->ne[2] : 1, OW = op->ne[1];
     return (is2 || x->ne[3] == 1) && IC * KK <= INT_MAX && N * OH <= INT_MAX && OW <= INT_MAX && (size_t) (is2 ? x->nb[3] : x->nb[2]) % 4 == 0 &&
@@ -1273,8 +1284,13 @@ static bool gen9_im2col(gen9_context * ctx, struct ggml_tensor * node) {
     const long ofs0 = (long) ((is2 ? x->nb[3] : x->nb[2]) / 4), ofs1 = (long) ((is2 ? x->nb[2] : x->nb[1]) / 4);
     int rc;
     { std::lock_guard<std::mutex> lk(gpu_mu);
-      rc = gen9blas_im2col(N, IC, IH, IW, (const float *) x->data, ofs0, ofs1, KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5],
-                           node->data, node->type == GGML_TYPE_F16, ctx->ew_sync); }
+      if (is2 && im2col_nhwc_src(x))
+          rc = gen9blas_im2col_nhwc(N, IC, IH, IW, (const float *) x->data, (int64_t) (x->nb[3] / 4), (int64_t) (x->nb[1] / 4),
+                                    (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], node->data,
+                                    node->type == GGML_TYPE_F16, ctx->ew_sync);
+      else
+          rc = gen9blas_im2col(N, IC, IH, IW, (const float *) x->data, ofs0, ofs1, KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5],
+                               node->data, node->type == GGML_TYPE_F16, ctx->ew_sync); }
     if (!ew_after(ctx, rc, "IM2COL")) return false;
     n_ew_im2col++;
     return true;
@@ -1442,6 +1458,8 @@ static bool overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) 
     const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
+// GEN9_EPI_ACT=0: ReLU / SiLU stay separate ops (needs the library's act epilogue, gen9-gpu-blas 2026-11-22)
+static bool act_epi_on(void) { static const bool v = [] { const char * e = getenv("GEN9_EPI_ACT"); return !(e && !strcmp(e, "0")); }(); return v; }
 static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     if (epi_off() || !gen9blas_has(GEN9BLAS_FEAT_EPILOG_EXT)) return 0;
     struct ggml_tensor * mm = cg->nodes[i];
@@ -1459,9 +1477,11 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     const float * R = nullptr; int ldr = 0;
     if (i + 2 < cg->n_nodes && ggml_node_has_n_uses(cg, i + 1, 1)) {
         struct ggml_tensor * nx = cg->nodes[i + 2];
-        if (nx->op == GGML_OP_UNARY && ggml_get_unary_op(nx) == GGML_UNARY_OP_GELU && nx->src[0] == add &&
-            ggml_are_same_shape(nx, add) && rows_f32(nx)) {
-            gelu = 1; out = nx; used = 3;
+        const enum ggml_unary_op uo = nx->op == GGML_OP_UNARY ? ggml_get_unary_op(nx) : GGML_UNARY_OP_COUNT;
+        if ((uo == GGML_UNARY_OP_GELU || (act_epi_on() && (uo == GGML_UNARY_OP_RELU || uo == GGML_UNARY_OP_SILU))) &&
+            nx->src[0] == add && ggml_are_same_shape(nx, add) && rows_f32(nx)) {
+            // activation in the epilogue (gen9blas_gemm_pb_f16w_ex act): 1 GELU, 2 ReLU, 3 SiLU (PP-DocLayoutV3 convs)
+            gelu = uo == GGML_UNARY_OP_GELU ? 1 : uo == GGML_UNARY_OP_RELU ? 2 : 3; out = nx; used = 3;
         } else if (nx->op == GGML_OP_ADD && (nx->src[0] == add || nx->src[1] == add) && ggml_are_same_shape(nx, add) && rows_f32(nx)) {
             const struct ggml_tensor * r = nx->src[0] == add ? nx->src[1] : nx->src[0];
             if (ggml_are_same_shape(r, add) && rows_f32(r)) {
@@ -1491,7 +1511,7 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
         n_epi_fallback++;
         return gen9_mul_mat(ctx, mm) ? 1 : -1;
     }
-    n_epi++; n_mm_f16++; if (gelu) n_epi_gelu++; if (R) n_epi_res++;
+    n_epi++; n_mm_f16++; if (gelu == 1) n_epi_gelu++; else if (gelu) n_epi_act++; if (R) n_epi_res++;
     return used;
 }
 
