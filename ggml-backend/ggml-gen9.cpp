@@ -35,6 +35,7 @@
 
 static std::atomic<long> n_graphs{0}, n_noop{0}, n_mm_cached{0}, n_mm_packed{0}, n_mm_percall{0}, n_mm_f16{0}, n_mm_f16_fallback{0},
                          n_ffn_fused{0}, n_ffn_fallback{0}, n_glu_alone{0}, n_glu_asked{0}, n_glu_declined{0};
+static std::atomic<long> n_mm_batched{0};
 static std::atomic<long> n_mm_asked{0}, n_mm_declined_shape{0}, n_mm_declined_type{0}, n_mm_declined_batch{0},
                          n_mm_declined_hint{0}, n_mm_declined_gpu{0};
 
@@ -111,6 +112,7 @@ static void gen9_report(void) {
     fprintf(stderr, "gen9: quantized weights dequantized %ld (on the GPU: %ld; to F32 because of FP16 range: %ld), %.2f s "
             "(GPU %.2f; CPU path: alloc %.2f, to_float+FP16 %.2f, pack_b %.2f)\n", n_dequant.load(), n_dequant_gpu.load(),
             n_dequant_f32.load(), t_dequant_s.load(), t_deq_gpu_s.load(), t_deq_alloc_s.load(), t_deq_cpu_s.load(), t_deq_pack_s.load());
+    fprintf(stderr, "gen9: batched F32 MUL_MAT (one SGEMM per batch) %ld\n", n_mm_batched.load());
     fprintf(stderr, "gen9: supports_op MUL_MAT asked %ld, declined: shape/layout %ld, type %ld, batch<32 %ld, hint %ld, no GPU %ld\n",
             n_mm_asked.load(), n_mm_declined_shape.load(), n_mm_declined_type.load(), n_mm_declined_batch.load(),
             n_mm_declined_hint.load(), n_mm_declined_gpu.load());
@@ -375,6 +377,32 @@ static packed_t get_packed(gen9_context * ctx, const struct ggml_tensor * w) {
 }
 
 static void release(const packed_t & p) { if (p.temp && p.P) { gen9blas_flush(); gen9blas_packed_b_free(p.P); } }   // flush: no-wait work may still read it
+
+// Batched F32 x F32 MUL_MAT (attention scores and values over heads; PP-DocLayoutV3's AIFI and decoder self-attention ran on
+// ggml-cpu, ~40 ms per page with the splits around them): one SGEMM per batch, rows contiguous, any batch strides, w broadcast
+// over x's batches. GEN9_MM_BATCHED=0 turns it off.
+static bool mm_batched_ok(const struct ggml_tensor * op) {
+    static const bool off = getenv("GEN9_MM_BATCHED") && !atoi(getenv("GEN9_MM_BATCHED"));
+    const struct ggml_tensor * w = op->src[0], * x = op->src[1];
+    return !off && w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && (w->ne[2] > 1 || x->ne[2] > 1) &&
+           w->ne[3] == 1 && x->ne[3] == 1 && op->ne[3] == 1 && x->ne[2] % w->ne[2] == 0 && op->ne[2] == x->ne[2] && w->nb[0] == 4 &&
+           x->nb[0] == 4 && w->nb[1] % 4 == 0 && x->nb[1] % 4 == 0 && w->nb[2] % 4 == 0 && x->nb[2] % 4 == 0 && ggml_is_contiguous(op) &&
+           w->ne[0] <= INT_MAX && w->ne[1] <= INT_MAX && x->ne[1] <= INT_MAX && op->ne[0] >= 16 && op->ne[1] >= 16 && w->ne[0] >= 8 &&
+           (w->ne[2] > 1 ? w->ne[2] : x->ne[2]) <= 64;
+}
+static bool gen9_mul_mat_batched(struct ggml_tensor * dst) {
+    const struct ggml_tensor * w = dst->src[0], * x = dst->src[1];
+    const int K = (int) w->ne[0], N = (int) w->ne[1], M = (int) x->ne[1], rep = (int) (x->ne[2] / w->ne[2]);
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    for (int64_t b = 0; b < x->ne[2]; b++) {
+        const char * xb = (const char *) x->data + b * x->nb[2], * wb = (const char *) w->data + (b / rep) * w->nb[2];
+        char * db = (char *) dst->data + b * dst->nb[2];
+        if (gen9blas_gemm(GEN9BLAS_S, 0, 1, M, N, K, 1.0, xb, (int) (x->nb[1] / 4), wb, (int) (w->nb[1] / 4), 0.0, db,
+                          (int) (dst->nb[1] / 4))) { fprintf(stderr, "gen9: batched gemm failed: %s\n", gen9blas_error()); return false; }
+    }
+    n_mm_batched++;
+    return true;
+}
 
 // dst[M x N] = src1[M x K] . src0^T with src0 stored N x K row-major: gemm(A = src1, B = src0 transposed).
 // F32 weights: SGEMM. F16 and quantized weights: accurate FP16 GEMM (gemm_pb_f16w); a call whose result overflows FP16 is
@@ -1782,6 +1810,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                     ggml_is_contiguous(node->src[1]) && node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
                     ew_flush(ctx); mm_f32_recompute(node); n_mm_forced_f32++; pk = PR_MM; break;
                 }
+                if (mm_batched_ok(node)) { ew_flush(ctx); if (!gen9_mul_mat_batched(node)) return GGML_STATUS_FAILED; pk = PR_MM; break; }
                 if (ctx->nw) ctx->ew_pending = true;   // no-wait products: a CPU node or the split end must flush first
                 if (const struct ggml_tensor * im = deferred_of(ctx, node->src[1])) {   // conv: im2col straight into the packed input
                     const int used = gen9_try_conv_pack(ctx, cgraph, i, im);
@@ -2031,9 +2060,13 @@ static bool gen9_supports_mul_mat(const struct ggml_tensor * op) {
     if (!w_ok || !x_ok || op->type != GGML_TYPE_F32) {
         n_mm_declined_type++; return false;
     }
+    if (mm_batched_ok(op)) { if (!gpu_ok()) { n_mm_declined_gpu++; return false; } return true; }
     if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
         !ggml_is_contiguous(op) || !fits_int(w->ne[0]) || !fits_int(w->ne[1]) || !fits_int(x->ne[1])) { n_mm_declined_shape++; return false; }
-    if (op->ne[0] < 32 || op->ne[1] < min_batch() || x->ne[0] < 32) { n_mm_declined_batch++; return false; }
+    // N or K under 32 pad the GEMM tiles; worth it only for many rows (PP-DocLayoutV3 stem: 160000 x 32 x 27 and 160000 x 16 x 128
+    // ran ~36 ms on ggml-cpu per page)
+    const bool narrow = op->ne[0] < 32 || x->ne[0] < 32;
+    if ((narrow && !(op->ne[1] >= 4096 && op->ne[0] >= 8 && x->ne[0] >= 8)) || op->ne[1] < min_batch()) { n_mm_declined_batch++; return false; }
     if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD) { n_mm_declined_hint++; return false; }
     if (w->type != GGML_TYPE_F32) {   // FP16 chunk sums and FP16 activations: not allowed if F32 / BF16 precision is required
         const enum ggml_prec acc = ggml_prec_get_acc(op), p1 = ggml_prec_get_src(op, 1);
