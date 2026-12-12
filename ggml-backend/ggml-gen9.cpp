@@ -62,6 +62,11 @@ static bool mm_nowait_on(void) { static const bool v = [] { const char * e = get
 // GEN9_MM_NOWAIT_M: largest M (tokens) of a no-wait split's products (default 16: decoding). Larger values queue prefill
 // splits too (experiment, 2026-11-20: GPU idle between waits on Gen12); an FP16 overflow still fails the graph.
 static int mm_nowait_m(void) { static const int v = [] { const char * e = getenv("GEN9_MM_NOWAIT_M"); const int m = e ? atoi(e) : 16; return m >= 1 ? m : 16; }(); return v; }   // FLASH_ATTN_EXT with F16 K/V gathered from another layout (fa_f16_gather_off)
+// GEN9_CHAIN=1 (opt-in): queue all GPU work of a graph split and wait once, instead of once per MUL_MAT / attention.
+// GEN9_CHAIN_BUDGET_MS (default 100): longest estimated GPU time queued in one submission (preemption timeout).
+static bool chain_on(void) { static const bool v = [] { const char * e = getenv("GEN9_CHAIN"); return e && !strcmp(e, "1"); }(); return v; }
+static double chain_budget_ms(void) { static const double v = [] { const char * e = getenv("GEN9_CHAIN_BUDGET_MS"); return e && atof(e) > 0 ? atof(e) : 100.0; }(); return v; }
+static std::atomic<long> n_chain_splits{0}, n_chain_budget{0}, n_chain_fallback{0}, n_chain_overflow_fail{0};
 static std::atomic<long> n_fa_f32kv{0}, n_mm_forced_f32{0}, n_ew_im2col{0}, n_ew_cpy{0}, n_ew_cpy_cpu{0}, n_ew_upscale{0}, n_ew_vrope{0};   // FLASH_ATTN_EXT with F32 K/V converted to FP16 (NeMo)
 // GATED_DELTA_NET (Qwen3.5 linear attention): on the GPU / asked / declined / library error -> ggml-cpu. Opt-in (GEN9_GDN=1):
 // on Gen9 the recurrent kernel is as fast as ggml-cpu with 8 threads (32 heads x 512 tokens: 24 vs 25 ms) and the extra
@@ -87,6 +92,8 @@ static bool prof_on(void) { static const bool v = getenv("GEN9_PROF") && atoi(ge
 static void gen9_report(void) {
     fprintf(stderr, "gen9: FLASH_ATTN_EXT with KV streams on the GPU %ld (decoding kernel %ld), back to ggml-cpu %ld; GEN9_ATTN_VERIFY nodes %ld, max NMSE %.3e\n", n_fa_streams.load() + n_fa_dec.load(), n_fa_dec.load(), n_fa_streams_cpu.load(), n_fa_verify.load(), fa_verify_max);
     fprintf(stderr, "gen9: no-wait splits (GEN9_MM_NOWAIT) %ld, failed on FP16 overflow %ld\n", n_nw_splits.load(), n_nw_overflow.load());
+    if (n_chain_splits) fprintf(stderr, "gen9: chain splits (GEN9_CHAIN) %ld; budget flushes %ld; FP16 overflow: split recomputed on ggml-cpu %ld, failed %ld\n",
+                               n_chain_splits.load(), n_chain_budget.load(), n_chain_fallback.load(), n_chain_overflow_fail.load());
     fprintf(stderr, "gen9: MUL_MAT groups on one input (Q/K/V) %ld covering %ld MUL_MATs; candidates refused for memory overlap %ld; "
             "outputs recomputed in F32 after FP16 overflow %ld\n", n_multi_groups.load(), n_multi_mm.load(), n_multi_overlap.load(),
             n_multi_fallback.load());
@@ -189,6 +196,7 @@ struct gen9_context {
     gen9_context() { std::lock_guard<std::mutex> lk(gpu_mu); g_wcache.refs++; }
     bool ew_sync = false, ew_pending = false, ew_cpu = false;   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
     bool nw = false;   // this split runs its products in gen9blas no-wait mode (GEN9_MM_NOWAIT=1, all MUL_MATs with M <= 16)   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
+    double chain_ms = 0;   // GEN9_CHAIN: estimated GPU time queued since the last submission
     std::vector<char> done;   // per graph_compute: nodes already computed by a MUL_MAT group   // per graph_compute: wait after each elementwise op / ops queued, not waited for
     ggml_backend_t cpu = nullptr;   // ggml-cpu for FLASH_ATTN_EXT nodes whose mask turns out not to be supported (created on first use)
     // packed GEMM inputs written by LayerNorm (gen9blas_layer_norm_pack), per graph_compute; two buffers in turn: reusing
@@ -1167,9 +1175,12 @@ static void gen9_flash_attn(gen9_context * ctx, struct ggml_cgraph * cg, int i) 
     int launches = 0, rc;
     {
         std::lock_guard<std::mutex> lk(gpu_mu);
-        rc = gen9blas_attn_f16kv(D, H, HKV, nq, nk, (const float *) q->data, (const uint16_t *) k->data, reg_bytes(k),
-                                 (const uint16_t *) v->data, reg_bytes(v), (float *) dst->data, fa_param(dst, 0), vis0, dvis, &launches);
+        // GEN9_CHAIN: queued (sync = 0) -- K/V are read in place here and no CPU-written staging buffer is reused
+        rc = gen9blas_attn_f16kv_ex(D, H, HKV, nq, nk, (const float *) q->data, (const uint16_t *) k->data, reg_bytes(k),
+                                    (const uint16_t *) v->data, reg_bytes(v), (float *) dst->data, fa_param(dst, 0), vis0, dvis,
+                                    ctx->nw ? 0 : 1, &launches);
     }
+    if (ctx->nw) ctx->ew_pending = true;   // queued (or possibly queued): a CPU reader must flush first
     if (rc) {
         if (rc < 0) { n_fa_cpu_err++; fprintf(stderr, "gen9: attention on the GPU failed (%s); ggml-cpu\n", gen9blas_error()); }
         else n_fa_cpu_lib++;
@@ -1948,6 +1959,63 @@ static void gen9_gdn(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     n_gdn++;
 }
 
+// ---------------- GEN9_CHAIN: one submission per split ----------------
+// Conservative GPU time of a node in ms (the 200 GFLOPS of lib/src/gemm.c est_ms on Gen12, plus a fixed cost).
+static double node_est_ms(const struct ggml_tensor * n) {
+    double fl = 0;
+    if (n->op == GGML_OP_MUL_MAT)
+        fl = 2.0 * (double) n->src[0]->ne[0] * (double) n->ne[0] * (double) n->ne[1] * (double) n->ne[2] * (double) n->ne[3];
+    else if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+        const struct ggml_tensor * q = n->src[0], * k = n->src[1];
+        fl = 4.0 * (double) q->ne[0] * (double) q->ne[2] * (double) q->ne[1] * (double) k->ne[1];
+    }
+    return fl / 200e6 + 0.01;
+}
+static bool chain_over(gen9_context * ctx, double ms) { return ctx->nw && ctx->chain_ms > 0 && ctx->chain_ms + ms > chain_budget_ms(); }
+static void chain_add(gen9_context * ctx, double ms) { if (ctx->nw) ctx->chain_ms += ms; }
+// Submit and wait: the budget guard must not rely on ew_pending being exactly right (a wait with nothing queued is free).
+static void chain_flush(gen9_context * ctx) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    if (gen9blas_flush()) fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error());
+    ctx->ew_pending = false;
+}
+// Does the split hold work this backend runs on the GPU? (Spans are only registered then.)
+static bool split_has_gpu(struct ggml_cgraph * cg) {
+    for (int i = 0; i < cg->n_nodes; i++) {
+        const struct ggml_tensor * n = cg->nodes[i];
+        if (!(n->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
+        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_FLASH_ATTN_EXT || n->op == GGML_OP_GLU || n->op == GGML_OP_GATED_DELTA_NET) return true;
+        if (is_ew_op(n->op) && !ew_off()) return true;
+    }
+    return false;
+}
+// A node that writes into memory it also reads (in place): recomputing the split would apply it twice.
+static bool split_has_inplace(struct ggml_cgraph * cg) {
+    for (int i = 0; i < cg->n_nodes; i++) {
+        const struct ggml_tensor * n = cg->nodes[i];
+        if (ggml_op_is_empty(n->op)) continue;
+        for (int s = 0; s < GGML_MAX_SRC; s++) if (overlaps(n, n->src[s])) return true;
+    }
+    return false;
+}
+static bool ensure_cpu(gen9_context * ctx) {
+    if (!ctx->cpu) {
+        ctx->cpu = ggml_backend_cpu_init();
+        const char * e = getenv("GEN9_CPU_THREADS");
+        ggml_backend_cpu_set_n_threads(ctx->cpu, e && atoi(e) > 0 ? atoi(e) : (int) std::max(1u, std::thread::hardware_concurrency()));
+    }
+    return ctx->cpu != nullptr;
+}
+// After an FP16 overflow in a chained split: the GPU work is finished (flushed), so the whole split is recomputed on
+// ggml-cpu. Numerics are then the CPU's (like any node this backend declines), not the GPU's.
+static int cpu_rerun_split(gen9_context * ctx, struct ggml_cgraph * cg) {
+    if (!ensure_cpu(ctx)) return -1;
+    struct ggml_cgraph one = *cg;
+    one.size = 0; one.n_nodes = cg->n_nodes; one.n_leafs = 0; one.nodes = cg->nodes;
+    one.grads = nullptr; one.grad_accs = nullptr; one.leafs = nullptr; one.uid = 0;
+    return ggml_backend_graph_compute(ctx->cpu, &one) == GGML_STATUS_SUCCESS ? 0 : -1;
+}
+
 static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     gen9_context * ctx = (gen9_context *) backend->context;
     n_graphs++;
@@ -1956,7 +2024,9 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
     // GEN9_MM_NOWAIT=1: a split whose products all have M <= 16 (several sequences decoded together) queues them without
     // waiting; one wait at the end, then the FP16-overflow flags: any overflow fails the graph (the caller retries without)
     ctx->nw = false;
-    if (mm_nowait_on()) {
+    const bool chained = chain_on() && gpu_ok() && split_has_gpu(cgraph);   // GEN9_CHAIN: any M, one wait per split
+    if (chained) ctx->nw = true;
+    if (!ctx->nw && mm_nowait_on()) {
         bool mm = false, small = true;
         for (int j = 0; j < cgraph->n_nodes; j++) {
             const struct ggml_tensor * n = cgraph->nodes[j];
@@ -1966,6 +2036,8 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
         ctx->nw = mm && small;
     }
     ew_begin(ctx, cgraph);
+    ctx->chain_ms = 0;
+    if (ctx->nw && chained) n_chain_splits++;
     struct ew_guard { gen9_context * c; ~ew_guard() { ew_end(c); } } guard{ ctx };
     struct nw_guard { gen9_context * c; ~nw_guard() { if (c->nw) { std::lock_guard<std::mutex> lk(gpu_mu); gen9blas_flush(); gen9blas_nowait_pending(); gen9blas_set_nowait(0); c->nw = false; } } } nwg{ ctx };
     if (ctx->nw) { std::lock_guard<std::mutex> lk(gpu_mu); gen9blas_set_nowait(1); n_nw_splits++; }
@@ -1976,6 +2048,8 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
         struct ggml_tensor * node = cgraph->nodes[i];
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { n_noop++; continue; }
         if (ctx->done[i]) continue;
+        if (chain_over(ctx, node_est_ms(node))) { chain_flush(ctx); ctx->chain_ms = 0; n_chain_budget++; }
+        chain_add(ctx, node_est_ms(node));
         const bool prof = prof_on(); const int i0 = i; int pk = -1;
         std::chrono::steady_clock::time_point pt0;
         std::vector<char> done0;
@@ -1989,9 +2063,14 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                 // per call, SGEMM) instead of the FP16 paths -- to measure what FP16 costs in accuracy; slow
                 if (mm_f32_forced() && node->src[1]->type == GGML_TYPE_F32 && node->src[0]->type != GGML_TYPE_F32 &&
                     ggml_is_contiguous(node->src[1]) && node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1) {
-                    ew_flush(ctx); mm_f32_recompute(node); n_mm_forced_f32++; pk = PR_MM; break;
+                    ew_flush(ctx); mm_f32_recompute(node); n_mm_forced_f32++; if (ctx->nw) ctx->ew_pending = true; pk = PR_MM; break;
                 }
-                if (mm_batched_ok(node)) { ew_flush(ctx); if (!gen9_mul_mat_batched(node)) return GGML_STATUS_FAILED; pk = PR_MM; break; }
+                if (mm_batched_ok(node)) {
+                    ew_flush(ctx);
+                    if (!gen9_mul_mat_batched(node)) return GGML_STATUS_FAILED;
+                    if (ctx->nw) ctx->ew_pending = true;
+                    pk = PR_MM; break;
+                }
                 if (ctx->nw) ctx->ew_pending = true;   // no-wait products: a CPU node or the split end must flush first
                 if (const struct ggml_tensor * im = deferred_of(ctx, node->src[1])) {   // conv: im2col straight into the packed input
                     const int used = gen9_try_conv_pack(ctx, cgraph, i, im);
@@ -1999,7 +2078,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                     if (used > 0) { i += used - 1; pk = PR_EPI; break; }
                     if (!materialize(ctx, im)) return GGML_STATUS_FAILED;
                 }
-                if (gen9_try_ffn(ctx, cgraph, i)) { i += 3; pk = PR_FFN; break; }
+                if (gen9_try_ffn(ctx, cgraph, i)) { chain_add(ctx, 3 * node_est_ms(node)); i += 3; pk = PR_FFN; break; }
                 if (gen9_try_multi(ctx, cgraph, i)) { pk = PR_QKV; break; }
                 {
                     const int used = gen9_try_epi(ctx, cgraph, i);
@@ -2116,12 +2195,26 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
     while (!ctx->im2col_deferred.empty())   // never left: its MUL_MAT is in the same graph; written anyway for any other reader
         if (!materialize(ctx, *ctx->im2col_deferred.begin())) return GGML_STATUS_FAILED;
     if (ctx->nw) {
-        std::lock_guard<std::mutex> lk(gpu_mu);
-        if (gen9blas_flush()) { fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error()); return GGML_STATUS_FAILED; }
-        ctx->ew_pending = false;
-        const int bad = gen9blas_nowait_pending();
-        gen9blas_set_nowait(0); ctx->nw = false;
-        if (bad) { n_nw_overflow++; fprintf(stderr, "gen9: %d no-wait products overflowed FP16; graph failed (rerun without GEN9_MM_NOWAIT)\n", bad); return GGML_STATUS_FAILED; }
+        int bad;
+        {
+            std::lock_guard<std::mutex> lk(gpu_mu);
+            if (gen9blas_flush()) { fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error()); return GGML_STATUS_FAILED; }
+            ctx->ew_pending = false;
+            bad = gen9blas_nowait_pending();
+            gen9blas_set_nowait(0); ctx->nw = false;
+        }
+        if (bad) {
+            n_nw_overflow++;
+            if (chained && !split_has_inplace(cgraph)) {   // the GPU work is done and the split writes nothing in place
+                n_chain_fallback++;
+                fprintf(stderr, "gen9: %d chained products overflowed FP16; recomputing the split on ggml-cpu\n", bad);
+                if (cpu_rerun_split(ctx, cgraph)) return GGML_STATUS_FAILED;
+            } else {
+                if (chained) n_chain_overflow_fail++;
+                fprintf(stderr, "gen9: %d no-wait products overflowed FP16; graph failed (rerun without GEN9_MM_NOWAIT / GEN9_CHAIN)\n", bad);
+                return GGML_STATUS_FAILED;
+            }
+        }
     }
     return GGML_STATUS_SUCCESS;
 }
