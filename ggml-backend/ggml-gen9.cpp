@@ -165,6 +165,10 @@ static void gen9_report(void) {
 // ---------------- GPU (lazy: first use) ----------------
 
 static std::mutex gpu_mu;   // gen9blas keeps global state (work buffers, one queue)
+// GEN9_CHAIN holds spans and the no-wait mode across a whole split, both process-wide: one chained split at a time.
+// Taken before gpu_mu (inside a split), never after it. With -np N contexts this serializes the GEN9 splits (the GPU
+// queue is serial anyway); without it a second context's span clear could invalidate the addresses of queued work.
+static std::mutex chain_mu;
 
 static bool gpu_ok(void) {
     static int state = -1;   // -1 not tried, 0 failed, 1 ready
@@ -195,6 +199,7 @@ struct gen9_context {
     size_t & cached_bytes = g_wcache.bytes;
     gen9_context() { std::lock_guard<std::mutex> lk(gpu_mu); g_wcache.refs++; }
     bool ew_sync = false, ew_pending = false, ew_cpu = false;   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
+    bool spans = false;   // this split registered kcl spans (only then may it clear them: they are process-wide)
     bool nw = false;   // this split runs its products in gen9blas no-wait mode (GEN9_MM_NOWAIT=1, all MUL_MATs with M <= 16)   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
     double chain_ms = 0;   // GEN9_CHAIN: estimated GPU time queued since the last submission
     std::vector<char> done;   // per graph_compute: nodes already computed by a MUL_MAT group   // per graph_compute: wait after each elementwise op / ops queued, not waited for
@@ -497,6 +502,7 @@ static bool gen9_mul_mat(gen9_context * ctx, struct ggml_tensor * dst) {
             }
             return true;
         }
+        if (ctx->ew_pending) { gen9blas_flush(); ctx->ew_pending = false; }   // pack_weight reads w on the CPU; gpu_mu held
         p = pack_weight(w);
         if (!p.P) { fprintf(stderr, "gen9: pack_b failed: %s\n", gen9blas_error()); return false; }
         temp = true;
@@ -1690,12 +1696,15 @@ static void ew_begin(gen9_context * ctx, struct ggml_cgraph * cg) {
     std::lock_guard<std::mutex> lk(gpu_mu);
     for (ggml_backend_buffer_t b : bufs)
         if (gen9blas_span(ggml_backend_buffer_get_base(b), ggml_backend_buffer_get_size(b), 1)) { ctx->ew_sync = true; break; }
-    if (ctx->ew_sync) { gen9blas_span_clear(); n_ew_sync_graphs++; ctx->nw = false; }
+        else ctx->spans = true;
+    if (ctx->ew_sync) { if (ctx->spans) gen9blas_span_clear(); ctx->spans = false; n_ew_sync_graphs++; ctx->nw = false; }
 }
 static void ew_end(gen9_context * ctx) {
     ew_flush(ctx);
+    if (!ctx->spans) return;   // nothing of this split to clear (spans are process-wide)
     std::lock_guard<std::mutex> lk(gpu_mu);
     gen9blas_span_clear();
+    ctx->spans = false;
 }
 
 // Whisper encoder: MUL_MAT (F16 or quantized weight, F32 activations) -> ADD(row bias) [-> GELU | -> ADD(residual)], each
@@ -2018,6 +2027,8 @@ static int cpu_rerun_split(gen9_context * ctx, struct ggml_cgraph * cg) {
 
 static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     gen9_context * ctx = (gen9_context *) backend->context;
+    // Declared first: released last, after the spans of this split are cleared (GEN9_CHAIN only).
+    std::unique_lock<std::mutex> chain_lock(chain_mu, std::defer_lock);
     n_graphs++;
     const auto pg0 = std::chrono::steady_clock::now();
     struct pr_guard { std::chrono::steady_clock::time_point t; ~pr_guard() { if (prof_on()) pr_graph_s = pr_graph_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); } } pguard{ pg0 };
@@ -2025,7 +2036,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
     // waiting; one wait at the end, then the FP16-overflow flags: any overflow fails the graph (the caller retries without)
     ctx->nw = false;
     const bool chained = chain_on() && gpu_ok() && split_has_gpu(cgraph);   // GEN9_CHAIN: any M, one wait per split
-    if (chained) ctx->nw = true;
+    if (chained) { chain_lock.lock(); ctx->nw = true; }   // spans / no-wait are process-wide: one chained split at a time
     if (!ctx->nw && mm_nowait_on()) {
         bool mm = false, small = true;
         for (int j = 0; j < cgraph->n_nodes; j++) {
