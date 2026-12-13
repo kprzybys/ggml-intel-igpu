@@ -410,3 +410,16 @@ CPU, MUL_MAT is generic); stage B (QKV) only if energy says so; separate reposit
   used in its results file**, because with the default `-ngl` (full offload) llama.cpp pins every layer's norm to the
   CPU (`src/llama-context.cpp:3257-3265`), and GEN9 (an ACCEL device) is affected by `-ngl` in no other way; older results
   are not recomputed, but a new-vs-old comparison needs a fresh baseline with the same `-ngl`.
+
+### 12.y Attention verification on every GPU path (`GEN9_ATTN_VERIFY=1`, 2026-12-13)
+
+`GEN9_ATTN_VERIFY=1` recomputes every FLASH_ATTN_EXT node that ran on the GPU on ggml-cpu, from the same inputs (same F16
+K/V, mask, scale, softcap), and records NMSE(GPU, CPU) per path: plain (prefix mask or none), runs (per-sequence mask or
+kv_rows: several sequences in one ubatch, as in `llama-server -np 4`), gathered or F32 K/V (encoders), KV streams, decoding.
+At exit (also without GEN9_INFO) one line per path gives the number of nodes, the largest NMSE and how many nodes are above 1e-8 (those are also
+printed one by one, first 20 per path, with D/H/HKV/n_q/n_k). The GPU result is put back after the comparison, so the
+outputs are the same with and without verify. If fewer nodes are verified than ran on the GPU, a warning says so.
+Before this change only the gathered, streams and decoding paths were verified, and the plain and runs paths (the ones
+the embedding models use) reported 0 nodes.
+Cost: each verified node waits for the GPU (also inside GEN9_CHAIN and no-wait splits) and computes the attention twice,
+so timings under verify are not representative. `GEN9_ATTN_VERIFY=0` or unset: off, no cost.

@@ -54,10 +54,21 @@ static std::atomic<long> n_fa_asked{0}, n_fa_off{0}, n_fa_decl_type{0}, n_fa_dec
 static std::atomic<long> n_fa_gpu{0}, n_fa_launch{0}, n_fa_rows{0}, n_fa_cpu_mask{0}, n_fa_cpu_rows{0}, n_fa_cpu_lib{0}, n_fa_cpu_err{0};
 static std::atomic<long> n_fa_streams{0}, n_fa_streams_cpu{0}, n_fa_verify{0}, n_fa_dec{0};
 static std::atomic<double> fa_verify_max{0.0};   // GEN9_ATTN_VERIFY: written from several threads
-static void fa_verify_note(double nmse) {   // atomic max
-    double m = fa_verify_max.load(std::memory_order_relaxed);
-    while (nmse > m && !fa_verify_max.compare_exchange_weak(m, nmse, std::memory_order_relaxed)) {}
+static void fa_verify_note(double nmse, std::atomic<double> & mx = fa_verify_max) {   // atomic max
+    double m = mx.load(std::memory_order_relaxed);
+    while (nmse > m && !mx.compare_exchange_weak(m, nmse, std::memory_order_relaxed)) {}
 }
+// GEN9_ATTN_VERIFY=1 (diagnostics): every FLASH_ATTN_EXT node that ran on the GPU is recomputed on ggml-cpu from the same
+// inputs (same F16 K/V, mask, scale, softcap) and NMSE(GPU, CPU) is recorded per path (fa_verify). The GPU result is put back
+// afterwards, so outputs are the same with and without verify. Each verified node waits for the GPU (also in GEN9_CHAIN /
+// no-wait splits) and runs the attention twice: timings under verify are not representative.
+enum { FAV_PLAIN, FAV_RUNS, FAV_GATHER, FAV_STREAMS, FAV_DEC, FAV_N };
+static const char * fav_name[FAV_N] = { "plain (prefix mask or none)", "runs (per-sequence mask / kv_rows)", "gathered or F32 K/V",
+                                        "KV streams", "decoding" };
+static std::atomic<long> fav_n[FAV_N], fav_big[FAV_N];
+static std::atomic<double> fav_max[FAV_N];
+static const double FAV_TOL = 1e-8;   // NMSE above this is printed per node (first 20 per path) and counted
+static bool fa_verify_on(void) { static const bool v = getenv("GEN9_ATTN_VERIFY") && strcmp(getenv("GEN9_ATTN_VERIFY"), "0") != 0; return v; }
 static std::atomic<long> n_fa_f16gather{0}, n_ew_setrows{0}, n_nw_splits{0}, n_nw_overflow{0};
 // GEN9_EW_VISION=0: CPY/CONT/DUP, UPSCALE and ROPE mode VISION stay on ggml-cpu (mtmd vision encoders, PaddleOCR-VL)
 static bool vision_ops_on(void) { static const bool v = [] { const char * e = getenv("GEN9_EW_VISION"); return !(e && !strcmp(e, "0")); }(); return v; }
@@ -95,6 +106,16 @@ static bool prof_on(void) { static const bool v = getenv("GEN9_PROF") && atoi(ge
 
 static void gen9_report(void) {
     fprintf(stderr, "gen9: FLASH_ATTN_EXT with KV streams on the GPU %ld (decoding kernel %ld), back to ggml-cpu %ld; GEN9_ATTN_VERIFY nodes %ld, max NMSE %.3e\n", n_fa_streams.load() + n_fa_dec.load(), n_fa_dec.load(), n_fa_streams_cpu.load(), n_fa_verify.load(), fa_verify_max.load());
+    if (fa_verify_on()) {
+        long tot = 0;
+        for (int p = 0; p < FAV_N; p++) {
+            tot += fav_n[p].load();
+            fprintf(stderr, "gen9: GEN9_ATTN_VERIFY %-36s nodes %6ld  max NMSE %.3e  above %.0e: %ld\n", fav_name[p], fav_n[p].load(),
+                    fav_max[p].load(), FAV_TOL, fav_big[p].load());
+        }
+        if (tot != n_fa_gpu.load())   // a GPU attention path without a fa_verify call
+            fprintf(stderr, "gen9: WARNING GEN9_ATTN_VERIFY verified %ld of %ld FLASH_ATTN_EXT nodes run on the GPU\n", tot, n_fa_gpu.load());
+    }
     fprintf(stderr, "gen9: no-wait splits (GEN9_MM_NOWAIT) %ld, failed on FP16 overflow %ld\n", n_nw_splits.load(), n_nw_overflow.load());
     if (n_chain_splits) fprintf(stderr, "gen9: chain splits (GEN9_CHAIN) %ld; budget flushes %ld; FP16 overflow: split recomputed on ggml-cpu %ld, failed %ld\n",
                                n_chain_splits.load(), n_chain_budget.load(), n_chain_fallback.load(), n_chain_overflow_fail.load());
@@ -899,6 +920,32 @@ static void fa_on_cpu(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     cpu_node(ctx, cg, i);
     t_fa_cpu_s = t_fa_cpu_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
+static void fa_verify(gen9_context * ctx, struct ggml_cgraph * cg, int i, int path) {   // GEN9_ATTN_VERIFY, see fav_name
+    struct ggml_tensor * dst = cg->nodes[i];
+    const struct ggml_tensor * q = dst->src[0], * k = dst->src[1];
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) fprintf(stderr, "gen9: WARNING GEN9_ATTN_VERIFY skips a non-contiguous FLASH_ATTN_EXT result (%s)\n", fav_name[path]);
+        return;
+    }
+    ew_flush(ctx);   // queued GPU work (GEN9_CHAIN, no-wait splits, queued decoding) must land before the result is read
+    const size_t n = ggml_nelements(dst);
+    std::vector<float> g((const float *) dst->data, (const float *) dst->data + n);
+    fa_on_cpu(ctx, cg, i);
+    const float * c = (const float *) dst->data;
+    double se = 0, sr = 0; size_t nonfin = 0;
+    for (size_t x = 0; x < n; x++) {
+        if (!std::isfinite(g[x])) { nonfin++; continue; }
+        const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x];
+    }
+    const double nmse = nonfin ? INFINITY : (sr > 0 ? se / sr : se);
+    memcpy(dst->data, g.data(), n * sizeof(float));   // keep the GPU result for the nodes that follow
+    fav_n[path]++; n_fa_verify++;
+    fa_verify_note(nmse, fav_max[path]); fa_verify_note(nmse);
+    if (nmse > FAV_TOL && fav_big[path]++ < 20)
+        fprintf(stderr, "gen9: ATTN_VERIFY %s: NMSE %.3e (non-finite %zu) D %d H %d HKV %d n_q %d n_k %d streams %d\n", fav_name[path], nmse, nonfin,
+                (int) q->ne[0], (int) q->ne[2], (int) k->ne[2], (int) q->ne[1], (int) k->ne[1], (int) q->ne[3]);
+}
 
 // One launch per run of fa_mask_runs. A run whose key order maps to consecutive cache rows reads K/V in place (Q/O
 // offset by t0 rows, K/V by the first row); otherwise its K/V rows are gathered into a reused, page-aligned staging
@@ -971,6 +1018,7 @@ static void gen9_flash_attn_runs(gen9_context * ctx, struct ggml_cgraph * cg, in
         launches += nl;
         for (int t = 0; t < r.nq; t++) fl += 4.0 * H * D * std::min<int64_t>(r.vis0 + (int64_t) r.dvis * t, nk);
     }
+    if (fa_verify_on()) fa_verify(ctx, cg, i, FAV_RUNS);
     n_fa_gpu++; n_fa_blk++; n_fa_blk_runs += (long) runs.size(); n_fa_blk_gather += gathered; n_fa_launch += launches; fa_flop = fa_flop + fl;
     if (rows) n_fa_rows++;
     t_fa_gpu_s = t_fa_gpu_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
@@ -1074,21 +1122,7 @@ static void gen9_flash_attn_f32kv(gen9_context * ctx, struct ggml_cgraph * cg, i
         }
         fa_on_cpu(ctx, cg, i); return;
     }
-    static const bool verify = getenv("GEN9_ATTN_VERIFY") != nullptr;   // diagnostics: GPU result vs ggml-cpu on the same node
-    if (verify) {
-        ew_flush(ctx);
-        const size_t n = ggml_nelements(dst);
-        std::vector<float> g((const float *) dst->data, (const float *) dst->data + n);
-        fa_on_cpu(ctx, cg, i);
-        const float * c = (const float *) dst->data;
-        double se = 0, sr = 0;
-        for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
-        const double nmse = sr > 0 ? se / sr : se;
-        fa_verify_note(nmse);
-        n_fa_verify++;
-        fprintf(stderr, "gen9: ATTN_VERIFY gathered D %d H %d HKV %d n_q %d n_k %d NMSE %.3e | q nb %zu/%zu/%zu k nb %zu/%zu/%zu v nb %zu/%zu/%zu\n",
-                D, H, HKV, nq, nv, nmse, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], v->nb[1], v->nb[2], v->nb[3]);
-    }
+    if (fa_verify_on()) fa_verify(ctx, cg, i, FAV_GATHER);
     n_fa_gpu++; if (k->type == GGML_TYPE_F16) n_fa_f16gather++; else n_fa_f32kv++; n_fa_launch += launches; fa_flop = fa_flop + 4.0 * H * D * (double) nv * nq;
     t_fa_gpu_s = t_fa_gpu_s + std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
 }
@@ -1130,19 +1164,7 @@ static void gen9_flash_attn_streams(gen9_context * ctx, struct ggml_cgraph * cg,
                                  (float *) dst->data, fa_param(dst, 0), vis.data(), dv, chunk, ctx->ew_sync); }
         if (rc) { fprintf(stderr, "gen9: decoding attention failed (%s); ggml-cpu\n", gen9blas_error()); n_fa_cpu_err++; n_fa_streams_cpu++; fa_on_cpu(ctx, cg, i); return; }
         ctx->ew_pending = !ctx->ew_sync;
-        static const bool verify = getenv("GEN9_ATTN_VERIFY") != nullptr;
-        if (verify) {
-            ew_flush(ctx);
-            const size_t n = ggml_nelements(dst);
-            std::vector<float> g((const float *) dst->data, (const float *) dst->data + n);
-            fa_on_cpu(ctx, cg, i);
-            const float * c = (const float *) dst->data;
-            double se = 0, sr = 0;
-            for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
-            const double nmse = sr > 0 ? se / sr : se;
-            fa_verify_note(nmse);
-            n_fa_verify++;
-        }
+        if (fa_verify_on()) fa_verify(ctx, cg, i, FAV_DEC);
         double fl = 0;
         for (int st = 0; st < ns; st++) for (int t = 0; t < nq; t++) fl += 4.0 * H * D * std::min(vis[st] + dv * t, nkl);
         n_fa_gpu++; n_fa_dec++; n_fa_launch += 2; fa_flop = fa_flop + fl;
@@ -1161,18 +1183,7 @@ static void gen9_flash_attn_streams(gen9_context * ctx, struct ggml_cgraph * cg,
         else n_fa_cpu_lib++;
         n_fa_streams_cpu++; fa_on_cpu(ctx, cg, i); return;
     }
-    static const bool verify = getenv("GEN9_ATTN_VERIFY") != nullptr;   // diagnostics: GPU result vs ggml-cpu on the same node
-    if (verify) {
-        const size_t n = ggml_nelements(dst);
-        std::vector<float> g((const float *) dst->data, (const float *) dst->data + n);
-        fa_on_cpu(ctx, cg, i);
-        const float * c = (const float *) dst->data;
-        double se = 0, sr = 0;
-        for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
-        const double nmse = sr > 0 ? se / sr : se;
-        fa_verify_note(nmse);
-        n_fa_verify++;
-    }
+    if (fa_verify_on()) fa_verify(ctx, cg, i, FAV_STREAMS);
     double fl = 0;
     for (int st = 0; st < ns; st++) for (int t = 0; t < nq; t++) fl += 4.0 * H * D * std::min(vis[st] + dv * t, nkl);
     n_fa_gpu++; n_fa_streams++; n_fa_launch += launches; fa_flop = fa_flop + fl;
@@ -1243,6 +1254,7 @@ static void gen9_flash_attn(gen9_context * ctx, struct ggml_cgraph * cg, int i) 
         else n_fa_cpu_lib++;
         fa_on_cpu(ctx, cg, i); return;
     }
+    if (fa_verify_on()) fa_verify(ctx, cg, i, FAV_PLAIN);
     double fl = 0;
     for (int t = 0; t < nq; t++) fl += 4.0 * H * D * std::min<int64_t>(vis0 + (int64_t) dvis * t, nk);
     n_fa_gpu++; n_fa_launch += launches; fa_flop = fa_flop + fl;
@@ -2704,7 +2716,7 @@ static const struct ggml_backend_reg_i gen9_reg_i = {
 
 ggml_backend_reg_t ggml_backend_gen9_reg(void) {
     static struct ggml_backend_reg reg = { /* .api_version = */ GGML_BACKEND_API_VERSION, /* .iface = */ gen9_reg_i, /* .context = */ NULL };
-    static bool once = [] { if (getenv("GEN9_INFO")) atexit(gen9_report); return true; }();
+    static bool once = [] { if (getenv("GEN9_INFO") || fa_verify_on()) atexit(gen9_report); return true; }();
     (void) once;
     return &reg;
 }
