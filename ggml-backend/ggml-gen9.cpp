@@ -2229,6 +2229,9 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
                 n_chain_fallback++;
                 fprintf(stderr, "gen9: %d chained products overflowed FP16; recomputing the split on ggml-cpu\n", bad);
                 if (cpu_rerun_split(ctx, cgraph)) return GGML_STATUS_FAILED;
+                // the GPU GEMM epilogues may have written packed inputs of overflowed results (GEN9_EPI_PACK): the CPU
+                // rerun writes the real tensors but not those copies, so drop them (the next GEMM packs for itself)
+                ctx->pa_map.clear();
             } else {
                 if (chained) n_chain_overflow_fail++;
                 fprintf(stderr, "gen9: %d no-wait products overflowed FP16; graph failed (rerun without GEN9_MM_NOWAIT / GEN9_CHAIN)\n", bad);
