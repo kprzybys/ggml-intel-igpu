@@ -53,7 +53,11 @@ static std::atomic<long> n_fa_asked{0}, n_fa_off{0}, n_fa_decl_type{0}, n_fa_dec
                          n_fa_decl_nq{0}, n_fa_decl_mask{0}, n_fa_decl_gpu{0};
 static std::atomic<long> n_fa_gpu{0}, n_fa_launch{0}, n_fa_rows{0}, n_fa_cpu_mask{0}, n_fa_cpu_rows{0}, n_fa_cpu_lib{0}, n_fa_cpu_err{0};
 static std::atomic<long> n_fa_streams{0}, n_fa_streams_cpu{0}, n_fa_verify{0}, n_fa_dec{0};
-static double fa_verify_max = 0;
+static std::atomic<double> fa_verify_max{0.0};   // GEN9_ATTN_VERIFY: written from several threads
+static void fa_verify_note(double nmse) {   // atomic max
+    double m = fa_verify_max.load(std::memory_order_relaxed);
+    while (nmse > m && !fa_verify_max.compare_exchange_weak(m, nmse, std::memory_order_relaxed)) {}
+}
 static std::atomic<long> n_fa_f16gather{0}, n_ew_setrows{0}, n_nw_splits{0}, n_nw_overflow{0};
 // GEN9_EW_VISION=0: CPY/CONT/DUP, UPSCALE and ROPE mode VISION stay on ggml-cpu (mtmd vision encoders, PaddleOCR-VL)
 static bool vision_ops_on(void) { static const bool v = [] { const char * e = getenv("GEN9_EW_VISION"); return !(e && !strcmp(e, "0")); }(); return v; }
@@ -90,7 +94,7 @@ static std::atomic<long> pr_n[PR_N];
 static bool prof_on(void) { static const bool v = getenv("GEN9_PROF") && atoi(getenv("GEN9_PROF")) != 0; return v; }
 
 static void gen9_report(void) {
-    fprintf(stderr, "gen9: FLASH_ATTN_EXT with KV streams on the GPU %ld (decoding kernel %ld), back to ggml-cpu %ld; GEN9_ATTN_VERIFY nodes %ld, max NMSE %.3e\n", n_fa_streams.load() + n_fa_dec.load(), n_fa_dec.load(), n_fa_streams_cpu.load(), n_fa_verify.load(), fa_verify_max);
+    fprintf(stderr, "gen9: FLASH_ATTN_EXT with KV streams on the GPU %ld (decoding kernel %ld), back to ggml-cpu %ld; GEN9_ATTN_VERIFY nodes %ld, max NMSE %.3e\n", n_fa_streams.load() + n_fa_dec.load(), n_fa_dec.load(), n_fa_streams_cpu.load(), n_fa_verify.load(), fa_verify_max.load());
     fprintf(stderr, "gen9: no-wait splits (GEN9_MM_NOWAIT) %ld, failed on FP16 overflow %ld\n", n_nw_splits.load(), n_nw_overflow.load());
     if (n_chain_splits) fprintf(stderr, "gen9: chain splits (GEN9_CHAIN) %ld; budget flushes %ld; FP16 overflow: split recomputed on ggml-cpu %ld, failed %ld\n",
                                n_chain_splits.load(), n_chain_budget.load(), n_chain_fallback.load(), n_chain_overflow_fail.load());
@@ -186,6 +190,12 @@ struct wkey {
     const void * data; size_t nbytes; int type; int64_t ne0, ne1;
     bool operator<(const wkey & o) const { return std::tie(data, nbytes, type, ne0, ne1) < std::tie(o.data, o.nbytes, o.type, o.ne0, o.ne1); }
 };
+// Key of the conv weight-permutation caches: the weight's data pointer alone is not enough, the permutation depends on
+// the geometry (a = C, b = KH*KW and c = 0 for tm_w; a = W3, b = KH, c = KW*C for tm_wg).
+struct tmkey {
+    const void * data; int a, b, c;
+    bool operator<(const tmkey & o) const { return std::tie(data, a, b, c) < std::tie(o.data, o.a, o.b, o.c); }
+};
 
 // The cache lives until the last backend instance is freed (llama.cpp frees it with the context, before the model
 // (design section 3.1): a data pointer cannot be reused for another weight while an entry exists.
@@ -199,6 +209,7 @@ struct gen9_context {
     size_t & cached_bytes = g_wcache.bytes;
     gen9_context() { std::lock_guard<std::mutex> lk(gpu_mu); g_wcache.refs++; }
     bool ew_sync = false, ew_pending = false, ew_cpu = false;   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
+    bool gpu_failed = false;   // a wait failed (e.g. after a GPU reset): fail the graph instead of returning stale results
     bool spans = false;   // this split registered kcl spans (only then may it clear them: they are process-wide)
     // kcl spans are process-wide: a split that registers them must keep the span list to itself until it clears
     // them, or another backend instance's span_clear drops them under its queued work. A chained split already
@@ -219,8 +230,8 @@ struct gen9_context {
     // gen9blas_im2col_nhwc_pack) with the weight's K permuted to match (tm_w, kept for the cached packing); a consumer that
     // needs the real im2col tensor writes it first (materialize)
     std::set<const struct ggml_tensor *> im2col_deferred;
-    std::map<const void *, std::vector<ggml_fp16_t>> tm_w;
-    std::map<const void *, std::vector<ggml_fp16_t>> tm_wg;   // tm_w with each kernel row padded (tap-shift GEN9_CONV_TS_KPAD=1)
+    std::map<tmkey, std::vector<ggml_fp16_t>> tm_w;
+    std::map<tmkey, std::vector<ggml_fp16_t>> tm_wg;   // tm_w with each kernel row padded (tap-shift GEN9_CONV_TS_KPAD=1)
     gen9blas_packed_a * pa_conv[2] = { nullptr, nullptr };
     size_t pa_conv_bytes = 0;
     int pa_conv_next = 0;
@@ -229,6 +240,21 @@ struct gen9_context {
         for (auto * pa : pa_conv) gen9blas_packed_a_free(pa);
         if (cpu) ggml_backend_free(cpu);
         std::lock_guard<std::mutex> lk(gpu_mu);
+        // Drop the cache entries keyed by this context's conv permutation vectors: those addresses die with the context,
+        // and a later allocation could reuse them for another tensor of the same nbytes / type / shape (a weight of the
+        // wrong model would then be reused). Only this context could have created them; queued work is assumed finished,
+        // as for the packed_a buffers freed above.
+        for (auto * m : { &tm_w, &tm_wg })
+            for (auto & kv : *m) {
+                if (!kv.second.data()) continue;
+                for (auto it = cache.begin(); it != cache.end();) {
+                    if (it->first.data != kv.second.data()) { ++it; continue; }
+                    const wkey & k = it->first;
+                    cached_bytes -= (size_t) ((k.ne1 + 15) / 16 * 16) * (size_t) ((k.ne0 + 31) / 32 * 32) * (k.type == GGML_TYPE_F32 ? 4 : 2);
+                    gen9blas_packed_b_free(it->second.P);
+                    it = cache.erase(it);
+                }
+            }
         if (--g_wcache.refs == 0) { for (auto & kv : cache) gen9blas_packed_b_free(kv.second.P); cache.clear(); cached_bytes = 0; }
     }
 };
@@ -396,7 +422,17 @@ static packed_t get_packed(gen9_context * ctx, const struct ggml_tensor * w) {
     return r;
 }
 
-static void release(const packed_t & p) { if (p.temp && p.P) { gen9blas_flush(); gen9blas_packed_b_free(p.P); } }   // flush: no-wait work may still read it
+// Wait for queued work. A failure (kcl reports a GPU reset only on the first wait after it, then advances its
+// sequence counter) must fail the graph: the results of the lost work are stale, not an error the GPU reports later.
+static bool gpu_wait(gen9_context * ctx) {
+    if (!gen9blas_flush()) return true;
+    fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error());
+    ctx->gpu_failed = true;
+    return false;
+}
+static void release(gen9_context * ctx, const packed_t & p) {   // flush: no-wait work may still read it
+    if (p.temp && p.P) { gpu_wait(ctx); gen9blas_packed_b_free(p.P); }
+}
 
 // Batched F32 x F32 MUL_MAT (attention scores and values over heads; PP-DocLayoutV3's AIFI and decoder self-attention ran on
 // ggml-cpu, ~40 ms per page with the splits around them): one SGEMM per batch, rows contiguous, any batch strides, w broadcast
@@ -437,8 +473,11 @@ static bool gen9_mul_mat_batched(struct ggml_tensor * dst) {
 // the same rows (the runner's 1x1 conv reads reshape views of the previous conv's output)
 static gen9blas_packed_a * pa_find(gen9_context * ctx, const struct ggml_tensor * x) {
     auto it = ctx->pa_map.find(x);
-    // by tensor only: ggml-alloc gives freed memory to other tensors of the same shape, so a data-pointer match can be stale
-    return it != ctx->pa_map.end() && it->second.data == x->data ? it->second.pa : nullptr;
+    // by tensor only: ggml-alloc gives freed memory to other tensors of the same shape, so a data-pointer match can be stale.
+    // The shape check catches a reused tensor object whose data pointer now holds another tensor of another shape; it
+    // cannot catch one of the same shape (that needs a per-graph-run id, which ggml does not provide).
+    return it != ctx->pa_map.end() && it->second.data == x->data && it->second.M == (int) ggml_nrows(x) &&
+           it->second.K == (int) x->ne[0] ? it->second.pa : nullptr;
 }
 // epilogue pack (GEN9_EPI_PACK=0 off): when a later MUL_MAT of this graph reads out's rows as its F32 input with an FP16 weight,
 // the GEMM writing out also writes them as that MUL_MAT's packed input (pk_a3_f32v skipped, bit-identical)
@@ -468,12 +507,6 @@ static gen9blas_packed_a * epi_pack_slot(gen9_context * ctx, struct ggml_cgraph 
     for (auto it = ctx->pa_map.begin(); it != ctx->pa_map.end();) it = it->second.pa == pa ? ctx->pa_map.erase(it) : std::next(it);
     return pa;
 }
-static void epi_pack_register(gen9_context * ctx, gen9blas_packed_a * pa, const struct ggml_tensor * out) {
-    if (pa && gen9blas_epilog_pack_done() && epi_pack_reader) {
-        gen9_context::pa_entry e; e.pa = pa; e.data = out->data; e.M = (int) ggml_nrows(out); e.K = (int) out->ne[0];
-        ctx->pa_map[epi_pack_reader] = e; n_epi_pack++;
-    } else if (pa) gen9blas_epilog_pack_done();
-}
 
 // dst[M x N] = src1[M x K] . src0^T with src0 stored N x K row-major: gemm(A = src1, B = src0 transposed).
 // F32 weights: SGEMM. F16 and quantized weights: accurate FP16 GEMM (gemm_pb_f16w); a call whose result overflows FP16 is
@@ -486,7 +519,7 @@ static bool gen9_mul_mat(gen9_context * ctx, struct ggml_tensor * dst) {
     std::vector<float> xf;   // F32 copy of FP16 activations, only for the F32 paths
     auto x_f32 = [&]() -> const float * {
         if (!xh) return (const float *) x->data;
-        if (xf.empty()) { if (ctx->ew_pending) { gen9blas_flush(); ctx->ew_pending = false; }   // x read on the CPU; gpu_mu held
+        if (xf.empty()) { if (ctx->ew_pending) { gpu_wait(ctx); ctx->ew_pending = false; }   // x read on the CPU; gpu_mu held
             xf.resize((size_t) M * K); for (int r = 0; r < M; r++) ggml_fp16_to_fp32_row((const ggml_fp16_t *) x->data + (size_t) r * lda, xf.data() + (size_t) r * K, K); }
         return xf.data();
     };
@@ -507,7 +540,7 @@ static bool gen9_mul_mat(gen9_context * ctx, struct ggml_tensor * dst) {
             }
             return true;
         }
-        if (ctx->ew_pending) { gen9blas_flush(); ctx->ew_pending = false; }   // pack_weight reads w on the CPU; gpu_mu held
+        if (ctx->ew_pending) { gpu_wait(ctx); ctx->ew_pending = false; }   // pack_weight reads w on the CPU; gpu_mu held
         p = pack_weight(w);
         if (!p.P) { fprintf(stderr, "gen9: pack_b failed: %s\n", gen9blas_error()); return false; }
         temp = true;
@@ -531,7 +564,7 @@ static bool gen9_mul_mat(gen9_context * ctx, struct ggml_tensor * dst) {
             rc = gen9blas_gemm(GEN9BLAS_S, 0, 1, M, N, K, 1.0, x_f32(), ldf, wf.data(), K, 0.0, dst->data, ldc);
         }
     }
-    if (temp) { if (ctx->nw) gen9blas_flush(); gen9blas_packed_b_free(p.P); }   // no-wait: the GPU may still read it
+    if (temp) { if (ctx->nw) gpu_wait(ctx); gen9blas_packed_b_free(p.P); }   // no-wait: the GPU may still read it
     if (rc) { fprintf(stderr, "gen9: MUL_MAT %s failed: %s\n", w->name, gen9blas_error()); return false; }
     return true;
 }
@@ -584,7 +617,7 @@ static bool gen9_try_ffn(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     if (gate->src[0]->ne[1] != down->src[0]->ne[0] || up->src[0]->ne[1] != gate->src[0]->ne[1]) return false;
     std::lock_guard<std::mutex> lk(gpu_mu);
     const packed_t g = get_packed(ctx, gate->src[0]), u = get_packed(ctx, up->src[0]), d = get_packed(ctx, down->src[0]);
-    struct rel3 { const packed_t & a, & b, & c; ~rel3() { release(a); release(b); release(c); } } rel{ g, u, d };
+    struct rel3 { gen9_context * ctx; const packed_t & a, & b, & c; ~rel3() { release(ctx, a); release(ctx, b); release(ctx, c); } } rel{ ctx, g, u, d };
     if (!g.P || !u.P || !d.P || g.t != GEN9BLAS_HS || u.t != GEN9BLAS_HS || d.t != GEN9BLAS_HS) return false;
     gen9blas_packed_b * Pg = g.P, * Pu = u.P, * Pd = d.P;
     int nonfinite = 0;
@@ -624,6 +657,20 @@ static float fa_param(const struct ggml_tensor * op, int i) { float v; memcpy(&v
 static int64_t fa_rows_behind(const struct ggml_tensor * t, size_t row) {
     if (!t->view_src) return t->ne[1];
     return (int64_t) ((ggml_nbytes(t->view_src) - t->view_offs) / row);
+}
+
+// Any FP16 in v[0..n) with an all-ones exponent (Inf or NaN)? Four lanes per 64-bit word: per lane the exponent
+// field (x & 0x7C00) + 0x0400 carries into the sign bit exactly when it was all ones, and no lane carries into
+// the next (max 0x8000 < 0x10000).
+static bool any_nonfinite_f16(const uint16_t * v, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint64_t w; memcpy(&w, v + i, sizeof w);
+        const uint64_t e = w & 0x7C007C007C007C00ull;
+        if ((e + 0x0400040004000400ull) & 0x8000800080008000ull) return true;
+    }
+    for (; i < n; i++) if ((v[i] & 0x7C00) == 0x7C00) return true;
+    return false;
 }
 
 // F32 K/V (NeMo-Speech.cpp's RoPE encoder: K = RoPE output, V = a view of the fused QKV projection, both permuted):
@@ -666,13 +713,14 @@ static bool fa_f32kv_ok(const struct ggml_tensor * op) {
 // GEN9_INFO: each declined FLASH_ATTN_EXT shape once (D, H, H_kv, n_q, n_k, mask, kv_rows, K/V type and strides)
 static void fa_shape_info(const struct ggml_tensor * op, const char * why) {
     if (!getenv("GEN9_INFO")) return;
-    static std::set<std::string> seen;
+    static std::set<std::string> seen; static std::mutex seen_mu;   // supports_op may be called from several threads
     const struct ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2];
     char b[400];
     snprintf(b, sizeof b, "gen9: FA declined (%s): D %ld H %ld HKV %ld n_q %ld n_k %ld q.ne3 %ld k.ne3 %ld mask %s rows %s K %s nb %zu/%zu/%zu V nb %zu/%zu/%zu",
              why, (long) q->ne[0], (long) q->ne[2], (long) k->ne[2], (long) q->ne[1], (long) k->ne[1], (long) q->ne[3], (long) k->ne[3],
              op->src[3] ? "yes" : "no", op->src[5] ? "yes" : "no", ggml_type_name(k->type), k->nb[1], k->nb[2], k->nb[3], v->nb[1], v->nb[2], v->nb[3]);
-    if (seen.insert(b).second) fprintf(stderr, "%s\n", b);
+    { std::lock_guard<std::mutex> lk(seen_mu); if (!seen.insert(b).second) return; }
+    fprintf(stderr, "%s\n", b);
 }
 
 // KV streams (llama-server -np N, ggml ne[3] = streams): F16 K/V in llama.cpp's per-stream cache layout, one F16 mask per
@@ -881,11 +929,10 @@ static void gen9_flash_attn_runs(gen9_context * ctx, struct ggml_cgraph * cg, in
             if (cr[j] != cr[0] + j) direct = false;
         }
         if (direct && cr[0] + nk > behind) direct = false;
-        if (direct)   // rows behind the visible ones (to the 16-row rounding): p = 0, but 0 * Inf/NaN in V is NaN
-            for (int64_t j = cr[0] + nv; j < cr[0] + nk && direct; j++) {
-                const uint16_t * vr = (const uint16_t *) ((const char *) v->data + j * v->nb[1]);
-                for (int64_t x = 0; x < (int64_t) HKV * D; x++) if ((vr[x] & 0x7C00) == 0x7C00) { direct = false; break; }
-            }
+        if (direct)   // keys the earlier rows of the run mask out (from the first row's visible count) and the rounding tail:
+                      // p = 0 there, but 0 * Inf/NaN in V is NaN
+            for (int64_t j = cr[0] + r.vis0; j < cr[0] + nk && direct; j++)
+                direct = !any_nonfinite_f16((const uint16_t *) ((const char *) v->data + j * v->nb[1]), (size_t) HKV * D);
         int nl = 0, rc = 1;
         {
             std::lock_guard<std::mutex> lk(gpu_mu);
@@ -897,6 +944,7 @@ static void gen9_flash_attn_runs(gen9_context * ctx, struct ggml_cgraph * cg, in
             } else {
                 const size_t need = 2 * (size_t) nk * row;
                 if (need > stage_bytes) {   // grow in MB steps; the old pinning stays in kcl's LRU until evicted
+                    gpu_wait(ctx);   // queued work of an earlier call (any context: the staging buffer is static) may still read it
                     free(stage); stage = nullptr; stage_bytes = 0;
                     const size_t sz = (need + (1u << 20) - 1) & ~(size_t) ((1u << 20) - 1);
                     if (posix_memalign((void **) &stage, 4096, sz) == 0) stage_bytes = sz; else stage = nullptr;
@@ -949,10 +997,10 @@ static void gen9_flash_attn_f32kv(gen9_context * ctx, struct ggml_cgraph * cg, i
         std::lock_guard<std::mutex> lk(gpu_mu);
         const size_t need = 2 * (size_t) nk * row + 8192;   // + the kernel's read-ahead past the end of K^T (attn_gen.py: >= NK*D*16 B)
         if (need > stage_bytes) {
-            if (ctx->ew_pending) {   // a queued gather of an earlier call may still use the old buffer
-                if (gen9blas_flush()) fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error());
-                ctx->ew_pending = false;
-            }
+            // queued work of an earlier call (any context: the staging buffer is static) may still read the old buffer;
+            // ctx->ew_pending covers only this context, and the flush costs only when the buffer grows
+            gpu_wait(ctx);
+            ctx->ew_pending = false;
             free(stage); stage = nullptr; stage_bytes = 0;
             const size_t sz = (need + (1u << 20) - 1) & ~(size_t) ((1u << 20) - 1);
             if (posix_memalign((void **) &stage, 4096, sz) == 0) { stage_bytes = sz; memset(stage, 0, sz); } else stage = nullptr;
@@ -1036,7 +1084,7 @@ static void gen9_flash_attn_f32kv(gen9_context * ctx, struct ggml_cgraph * cg, i
         double se = 0, sr = 0;
         for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
         const double nmse = sr > 0 ? se / sr : se;
-        if (nmse > fa_verify_max) fa_verify_max = nmse;
+        fa_verify_note(nmse);
         n_fa_verify++;
         fprintf(stderr, "gen9: ATTN_VERIFY gathered D %d H %d HKV %d n_q %d n_k %d NMSE %.3e | q nb %zu/%zu/%zu k nb %zu/%zu/%zu v nb %zu/%zu/%zu\n",
                 D, H, HKV, nq, nv, nmse, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], v->nb[1], v->nb[2], v->nb[3]);
@@ -1092,7 +1140,7 @@ static void gen9_flash_attn_streams(gen9_context * ctx, struct ggml_cgraph * cg,
             double se = 0, sr = 0;
             for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
             const double nmse = sr > 0 ? se / sr : se;
-            if (nmse > fa_verify_max) fa_verify_max = nmse;
+            fa_verify_note(nmse);
             n_fa_verify++;
         }
         double fl = 0;
@@ -1122,7 +1170,7 @@ static void gen9_flash_attn_streams(gen9_context * ctx, struct ggml_cgraph * cg,
         double se = 0, sr = 0;
         for (size_t x = 0; x < n; x++) { const double e = (double) g[x] - c[x]; se += e * e; sr += (double) c[x] * c[x]; }
         const double nmse = sr > 0 ? se / sr : se;
-        if (nmse > fa_verify_max) fa_verify_max = nmse;
+        fa_verify_note(nmse);
         n_fa_verify++;
     }
     double fl = 0;
@@ -1170,11 +1218,9 @@ static void gen9_flash_attn(gen9_context * ctx, struct ggml_cgraph * cg, int i) 
     if (nk % 16) {   // n_k itself not a multiple of 16 (no mask, checked in supports_op): read the rows behind the view
         nk = (nk + 15) / 16 * 16;
         ew_flush(ctx);     // the V rows below are read on the CPU (queued SET_ROWS first)
-        bool fin = true;   // keys >= vis0 get p = 0, but 0 * Inf/NaN in V is NaN: their V rows must be finite
-        for (int64_t j = vmax; j < nk && fin; j++) {
-            const uint16_t * r = (const uint16_t *) ((const char *) v->data + j * v->nb[1]);
-            for (int64_t x = 0; x < (int64_t) HKV * D; x++) if ((r[x] & 0x7C00) == 0x7C00) { fin = false; break; }   // exponent all ones
-        }
+        bool fin = true;   // keys >= vis0 are masked for at least one row: p = 0 there, but 0 * Inf/NaN in V is NaN
+        for (int64_t j = vis0; j < nk && fin; j++)
+            fin = !any_nonfinite_f16((const uint16_t *) ((const char *) v->data + j * v->nb[1]), (size_t) HKV * D);   // exponent all ones
         if (!fin) { n_fa_cpu_tail++; fa_on_cpu(ctx, cg, i); return; }
         n_fa_tail++;
     }
@@ -1256,7 +1302,7 @@ static bool gen9_try_multi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
         std::vector<const gen9blas_packed_b *> pp(n); std::vector<float *> C(n);
         for (int g = 0; g < n; g++) { pp[g] = P[g].P; C[g] = (float *) cg->nodes[grp[g]]->data; ldc[g] = (int) (cg->nodes[grp[g]]->nb[1] / 4); }
         rc = ok ? gen9blas_gemm_multi_f16w(M, (const float *) x->data, (int) (x->nb[1] / 4), n, pp.data(), C.data(), ldc.data(), nf.data()) : 1;
-        for (int g = 0; g < n; g++) release(P[g]);
+        for (int g = 0; g < n; g++) release(ctx, P[g]);
     }
     if (rc < 0) { fprintf(stderr, "gen9: gemm_multi_f16w failed: %s\n", gen9blas_error()); return false; }
     if (rc > 0) return false;
@@ -1283,7 +1329,7 @@ static bool is_ew_op(enum ggml_op o) { return o == GGML_OP_RMS_NORM || o == GGML
 static void ew_flush(gen9_context * ctx) {
     if (!ctx->ew_pending) return;
     std::lock_guard<std::mutex> lk(gpu_mu);
-    if (gen9blas_flush()) fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error());
+    gpu_wait(ctx);
     ctx->ew_pending = false;
 }
 static bool ew_after(gen9_context * ctx, int rc, const char * what) {
@@ -1763,6 +1809,7 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
     }
     int rc, nonfinite = 0;
     gen9blas_packed_a * opa = nullptr;
+    const struct ggml_tensor * pack_reader = nullptr;   // set when the GEMM's packed output is kept for this reader
     {
         std::lock_guard<std::mutex> lk(gpu_mu);
         packed_t p = get_packed(ctx, w);
@@ -1781,16 +1828,23 @@ static int gen9_try_epi(gen9_context * ctx, struct ggml_cgraph * cg, int i) {
         } else
             rc = gen9blas_gemm_pb_f16w_ex(M, (const float *) x->data, (int) (x->nb[1] / sizeof(float)), p.P, (float *) out->data,
                                           (int) (out->nb[1] / sizeof(float)), (const float *) bias->data, gelu, R, ldr, &nonfinite);
-        if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+        if (p.temp) { gpu_wait(ctx); gen9blas_packed_b_free(p.P); }
+        // The library's epilogue-pack state and epi_pack_reader are process-wide: consume them under gpu_mu (another
+        // context may run a GEMM between the block above and a registration done after the lock).
+        const bool keep = !rc && !nonfinite && opa && gen9blas_epilog_pack_done();
+        if (opa && !keep) gen9blas_epilog_pack_done();   // no packed output kept
+        pack_reader = keep ? epi_pack_reader : nullptr;
     }
     (void) K;
-    if (rc || nonfinite) gen9blas_epilog_pack_done();   // no packed output kept
     if (rc) { fprintf(stderr, "gen9: fused MUL_MAT %s failed: %s\n", w->name, gen9blas_error()); return 0; }
     if (nonfinite) {   // FP16 overflow: the MUL_MAT alone the usual way (it redoes it in F32), then the next nodes one by one
         n_epi_fallback++;
         return gen9_mul_mat(ctx, mm) ? 1 : -1;
     }
-    epi_pack_register(ctx, opa, out);
+    if (pack_reader) {
+        gen9_context::pa_entry e; e.pa = opa; e.data = out->data; e.M = (int) ggml_nrows(out); e.K = (int) out->ne[0];
+        ctx->pa_map[pack_reader] = e; n_epi_pack++;
+    }
     n_epi++; n_mm_f16++; if (gelu == 1) n_epi_gelu++; else if (gelu) n_epi_act++; if (R) n_epi_res++;
     return used;
 }
@@ -1851,7 +1905,7 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
             }
         }
     }
-    auto & wt = ctx->tm_w[w->data];
+    auto & wt = ctx->tm_w[{ w->data, C, KK, 0 }];
     if (wt.empty()) {   // [OC][C * KK] (k = c * KK + t, ggml's IM2COL order) -> [OC][KK * C] (k = t * C + c)
         wt.resize((size_t) OC * K);
         const ggml_fp16_t * src = (const ggml_fp16_t *) w->data;
@@ -1874,7 +1928,7 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
     if (ts && (Kts % 32 != 0 || W3 < KW * C)) ts = false;
     struct ggml_tensor wtg = wtm;
     if (ts && Kts != K) {   // padded rows: k = kh * W3 + kw * C + c
-        auto & g = ctx->tm_wg[w->data];
+        auto & g = ctx->tm_wg[{ w->data, W3, KH, KW * C }];
         if (g.empty()) {
             g.assign((size_t) OC * Kts, ggml_fp16_t());
             for (int o = 0; o < OC; o++)
@@ -1885,6 +1939,8 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
     }
     int rc, nonfinite = 0;
     gen9blas_packed_a * opa = nullptr;
+    bool keep_pack = false;   // the GEMM's packed output is kept for pack_reader (decided under gpu_mu)
+    const struct ggml_tensor * pack_reader = nullptr;
     {
         std::lock_guard<std::mutex> lk(gpu_mu);
         opa = epi_pack_slot(ctx, cg, i + used, out);
@@ -1898,7 +1954,10 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
             rc = gen9blas_conv_nhwc_f16w_ex(N, C, (int) x->ne[1], (int) x->ne[0], (const float *) x->data, (int64_t) (x->nb[3] / 4),
                                             (int64_t) (x->nb[1] / 4), (int64_t) (x->nb[0] / 4), KH, KW, OH, OW, pp[0], pp[1], pp[2], pp[3],
                                             pp[4], pp[5], p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)), bias, gelu, &nonfinite);
-            if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+            if (p.temp) { gpu_wait(ctx); gen9blas_packed_b_free(p.P); }
+            keep_pack = !rc && !nonfinite && opa && gen9blas_epilog_pack_done();
+            if (opa && !keep_pack) gen9blas_epilog_pack_done();
+            pack_reader = keep_pack ? epi_pack_reader : nullptr;
             goto conv_done;
         }
         size_t need = (size_t) (M + 15) / 16 * 16 * (size_t) ((K + 63) / 64 * 64) * 2 + 4096;
@@ -1906,7 +1965,7 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
             const size_t nt = (size_t) N * ts_S * ts_R2, rows = KH * ((nt + KH - 1) / KH) + KH - 1;
             need = std::max(need, rows * (size_t) W3 * 16 * 2 + 4096);
         }
-        if (need > ctx->pa_conv_bytes) { gen9blas_flush(); ctx->pa_conv_bytes = need; }   // the buffer may be reallocated: nothing in flight
+        if (need > ctx->pa_conv_bytes) { gpu_wait(ctx); ctx->pa_conv_bytes = need; }   // the buffer may be reallocated: nothing in flight
         const int s = ctx->pa_conv_next++ & 1;
         if (!ctx->pa_conv[s]) ctx->pa_conv[s] = gen9blas_packed_a_create();
         gen9blas_packed_a * pa = ctx->pa_conv[s];
@@ -1915,7 +1974,7 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
                 : GEN9BLAS_DECLINED;
         if (rc == 0) n_conv_ts++;
         if (rc == GEN9BLAS_DECLINED && ts && Kts != K) {   // padded weight but no tap-shift: the plain tap-major packing
-            if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+            if (p.temp) { gpu_wait(ctx); gen9blas_packed_b_free(p.P); }
             p = get_packed(ctx, &wtm);
             if (!p.P || p.t != GEN9BLAS_HS) { if (p.P && p.temp) gen9blas_packed_b_free(p.P); return 0; }
         }
@@ -1925,13 +1984,19 @@ static int gen9_try_conv_pack(gen9_context * ctx, struct ggml_cgraph * cg, int i
                                            pp[4], pp[5], pa, 0);
         if (!rc) rc = gen9blas_gemm_pa_f16w_ex(pa, p.P, (float *) out->data, (int) (out->nb[1] / sizeof(float)), bias, gelu, nullptr, 0,
                                                &nonfinite);
-        if (p.temp) { gen9blas_flush(); gen9blas_packed_b_free(p.P); }
+        if (p.temp) { gpu_wait(ctx); gen9blas_packed_b_free(p.P); }
+        // process-wide epilogue-pack state and epi_pack_reader: consumed under gpu_mu (see gen9_try_epi)
+        keep_pack = !rc && !nonfinite && opa && gen9blas_epilog_pack_done();
+        if (opa && !keep_pack) gen9blas_epilog_pack_done();
+        pack_reader = keep_pack ? epi_pack_reader : nullptr;
     }
 conv_done:
-    if (rc || nonfinite) { if (opa) gen9blas_epilog_pack_done(); opa = nullptr; }
     if (rc) { fprintf(stderr, "gen9: conv pack failed: %s\n", gen9blas_error()); return 0; }
     if (nonfinite) { n_conv_pack_fallback++; return 0; }   // FP16 overflow: the caller redoes it unfused (im2col materialized)
-    epi_pack_register(ctx, opa, out);
+    if (pack_reader) {
+        gen9_context::pa_entry e; e.pa = opa; e.data = out->data; e.M = (int) ggml_nrows(out); e.K = (int) out->ne[0];
+        ctx->pa_map[pack_reader] = e; n_epi_pack++;
+    }
     n_conv_pack++; n_epi++; n_mm_f16++; if (gelu) n_epi_act++;
     ctx->im2col_deferred.erase(im);
     return used;
@@ -1993,7 +2058,7 @@ static void chain_add(gen9_context * ctx, double ms) { if (ctx->nw) ctx->chain_m
 // Submit and wait: the budget guard must not rely on ew_pending being exactly right (a wait with nothing queued is free).
 static void chain_flush(gen9_context * ctx) {
     std::lock_guard<std::mutex> lk(gpu_mu);
-    if (gen9blas_flush()) fprintf(stderr, "gen9: flush failed: %s\n", gen9blas_error());
+    gpu_wait(ctx);
     ctx->ew_pending = false;
 }
 // Does the split hold work this backend runs on the GPU? (Spans are only registered then.)
@@ -2043,6 +2108,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
     // GEN9_MM_NOWAIT=1: a split whose products all have M <= 16 (several sequences decoded together) queues them without
     // waiting; one wait at the end, then the FP16-overflow flags: any overflow fails the graph (the caller retries without)
     ctx->nw = false;
+    ctx->gpu_failed = false;
     const bool chained = chain_on() && gpu_ok() && split_has_gpu(cgraph);   // GEN9_CHAIN: any M, one wait per split
     if (chained) { chain_lock.lock(); ctx->nw = true; }   // spans / no-wait are process-wide: one chained split at a time
     ctx->chain_held = chained;
@@ -2239,6 +2305,8 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
             }
         }
     }
+    ew_flush(ctx);   // the split's queued elementwise ops: ew_end waits only after the status is chosen
+    if (ctx->gpu_failed) return GGML_STATUS_FAILED;   // a wait failed (e.g. a GPU reset): no stale result as success
     return GGML_STATUS_SUCCESS;
 }
 
