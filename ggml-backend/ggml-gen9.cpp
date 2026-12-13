@@ -200,6 +200,11 @@ struct gen9_context {
     gen9_context() { std::lock_guard<std::mutex> lk(gpu_mu); g_wcache.refs++; }
     bool ew_sync = false, ew_pending = false, ew_cpu = false;   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
     bool spans = false;   // this split registered kcl spans (only then may it clear them: they are process-wide)
+    // kcl spans are process-wide: a split that registers them must keep the span list to itself until it clears
+    // them, or another backend instance's span_clear drops them under its queued work. A chained split already
+    // holds chain_mu for its whole duration (chain_held); any other span-using split takes it here.
+    bool chain_held = false;
+    std::unique_lock<std::mutex> span_lock;
     bool nw = false;   // this split runs its products in gen9blas no-wait mode (GEN9_MM_NOWAIT=1, all MUL_MATs with M <= 16)   // ew_cpu: split without a waiting GPU call: elementwise ops on ggml-cpu
     double chain_ms = 0;   // GEN9_CHAIN: estimated GPU time queued since the last submission
     std::vector<char> done;   // per graph_compute: nodes already computed by a MUL_MAT group   // per graph_compute: wait after each elementwise op / ops queued, not waited for
@@ -1693,6 +1698,7 @@ static void ew_begin(gen9_context * ctx, struct ggml_cgraph * cg) {
     // results/whisper-ewops-decoder-ab-gp-2026-11-14.txt. The rule is kept for the waits it does avoid.)
     if (any && !waits && !getenv("GEN9_EW_LONE_GPU")) { ctx->ew_cpu = true; n_ew_cpu_splits++; return; }
     if ((!any && !ctx->nw) || ctx->ew_sync) { if (ctx->ew_sync) ctx->nw = false; return; }
+    if (!ctx->chain_held) ctx->span_lock = std::unique_lock<std::mutex>(chain_mu);   // see gen9_context::span_lock
     std::lock_guard<std::mutex> lk(gpu_mu);
     for (ggml_backend_buffer_t b : bufs)
         if (gen9blas_span(ggml_backend_buffer_get_base(b), ggml_backend_buffer_get_size(b), 1)) { ctx->ew_sync = true; break; }
@@ -1701,10 +1707,12 @@ static void ew_begin(gen9_context * ctx, struct ggml_cgraph * cg) {
 }
 static void ew_end(gen9_context * ctx) {
     ew_flush(ctx);
-    if (!ctx->spans) return;   // nothing of this split to clear (spans are process-wide)
-    std::lock_guard<std::mutex> lk(gpu_mu);
-    gen9blas_span_clear();
-    ctx->spans = false;
+    if (ctx->spans) {   // nothing of this split to clear otherwise (spans are process-wide)
+        std::lock_guard<std::mutex> lk(gpu_mu);
+        gen9blas_span_clear();
+        ctx->spans = false;
+    }
+    if (ctx->span_lock.owns_lock()) ctx->span_lock.unlock();
 }
 
 // Whisper encoder: MUL_MAT (F16 or quantized weight, F32 activations) -> ADD(row bias) [-> GELU | -> ADD(residual)], each
@@ -2037,6 +2045,7 @@ static enum ggml_status gen9_graph_compute(ggml_backend_t backend, struct ggml_c
     ctx->nw = false;
     const bool chained = chain_on() && gpu_ok() && split_has_gpu(cgraph);   // GEN9_CHAIN: any M, one wait per split
     if (chained) { chain_lock.lock(); ctx->nw = true; }   // spans / no-wait are process-wide: one chained split at a time
+    ctx->chain_held = chained;
     if (!ctx->nw && mm_nowait_on()) {
         bool mm = false, small = true;
         for (int j = 0; j < cgraph->n_nodes; j++) {
